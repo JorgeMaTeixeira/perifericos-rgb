@@ -61,6 +61,8 @@ from via_hid import (
 
 PROFILES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles.json")
 KB_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keyboard_state.json")
+DEFAULT_WINDOW_WIDTH = 767
+DEFAULT_WINDOW_HEIGHT = 846
 
 DEFAULT_PROFILES: dict[str, dict[str, int]] = {
     "Trabalho (Branco 60%)": {"effect": 1, "brightness": 153, "speed": 127, "hue": 0, "saturation": 0},
@@ -314,8 +316,6 @@ class KeychronRGBWindow(QMainWindow):
         self._profiles: dict[str, dict] = self._load_profiles()
 
         self.setWindowTitle("Periféricos RGB")
-        self.setMinimumWidth(680)
-        self.setMaximumWidth(820)
 
         # Timers para evitar envio excessivo ao arrastar sliders
         self._brightness_timer = QTimer(self)
@@ -341,6 +341,12 @@ class KeychronRGBWindow(QMainWindow):
         self._kb_bat_timer.timeout.connect(self._periodic_kb_check)
 
         self._build_ui()
+        self.ensurePolished()
+        min_w = max(DEFAULT_WINDOW_WIDTH, self.minimumSizeHint().width())
+        min_h = self.minimumSizeHint().height()
+        self.setMinimumWidth(min_w)
+        self.setMaximumWidth(max(860, min_w + 60))
+        self.resize(min_w, max(DEFAULT_WINDOW_HEIGHT, min_h))
         if self._kb_battery_pct is not None:
             self._render_kb_battery(self._kb_battery_pct)
         self._setup_tray()
@@ -367,6 +373,7 @@ class KeychronRGBWindow(QMainWindow):
         outer_layout.setSpacing(12)
 
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(False)
         kb_tab = QWidget()
         main_layout = QVBoxLayout(kb_tab)
         main_layout.setContentsMargins(0, 8, 0, 0)
