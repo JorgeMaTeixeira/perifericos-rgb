@@ -360,6 +360,19 @@ def _apply_keyboard(
         dev.close()
 
 
+def _verify_keyboard_state(desired: str) -> bool | None:
+    """Lê o estado atual do teclado (sem escrever) e verifica se corresponde a 'on'/'off'."""
+    dev = KeychronRGBDevice()
+    try:
+        dev.connect()
+        state = dev.get_state()
+        return (state.effect == 0) if desired == "off" else (state.effect != 0)
+    except Exception:
+        return None
+    finally:
+        dev.close()
+
+
 def _apply_mouse(desired: str, cfg: dict | None = None) -> tuple[bool, str]:
     """Aplica 'on' ou 'off' ao rato. Devolve (sucesso, conn_type)."""
     cfg = cfg or {}
@@ -671,6 +684,8 @@ def run_daemon() -> int:
 
     last_mtimes = (0.0, 0.0, 0.0)
     eeprom_synced_key: tuple[str, str] | None = None
+    kb_verify_at: float | None = None
+    kb_verify_desired: str | None = None
     retry_step = 0
     backoff_schedule = (5.0, 10.0, 20.0, 30.0, 60.0)
 
@@ -686,6 +701,8 @@ def run_daemon() -> int:
             last_mtimes = mtimes
             last_applied = {"keyboard": None, "mouse": None}
             mouse_activity["pending_wake_reapply"] = False
+            kb_verify_at = None
+            kb_verify_desired = None
             power_state["force_reapply"] = False
             retry_step = 0
             if files_changed:
@@ -723,11 +740,41 @@ def run_daemon() -> int:
                     last_applied[dev_name] = None
                     if dev_name == "mouse":
                         mouse_activity["pending_wake_reapply"] = False
+                    elif dev_name == "keyboard":
+                        kb_verify_at = None
+                        kb_verify_desired = None
 
             if desired is not None:
                 # Só grava na EEPROM do teclado em transições normais Dia/Noite (nunca em lock/override)
                 persist_kb_eeprom = (not locked) and (not use_override)
                 sync_key = (phase, desired)
+
+                was_kb_verify_reapply = False
+                if kb_verify_at is not None and time.monotonic() >= kb_verify_at:
+                    verify_target = kb_verify_desired
+                    kb_verify_at = None
+                    kb_verify_desired = None
+                    if (
+                        cfg.get("control_keyboard", True)
+                        and last_applied["keyboard"] == desired
+                        and verify_target == desired
+                    ):
+                        with state_lock:
+                            if not power_state["off_pending"]:
+                                ok_state = _verify_keyboard_state(desired)
+                            else:
+                                ok_state = None
+                        if ok_state is False:
+                            log.info(
+                                "Teclado: estado revertido após reconexão/indicador 2.4G; "
+                                "a reaplicar '%s'.",
+                                desired,
+                            )
+                            last_applied["keyboard"] = None
+                            if persist_kb_eeprom:
+                                eeprom_synced_key = None
+                            was_kb_verify_reapply = True
+
                 force_kb_eeprom = persist_kb_eeprom and (eeprom_synced_key != sync_key)
 
                 pending = {
@@ -755,8 +802,15 @@ def run_daemon() -> int:
                                         )
                                         warned_offline[dev_name] = False
                                     last_applied[dev_name] = desired
-                                    if dev_name == "keyboard" and persist_kb_eeprom:
-                                        eeprom_synced_key = sync_key
+                                    if dev_name == "keyboard":
+                                        if persist_kb_eeprom:
+                                            eeprom_synced_key = sync_key
+                                        if info != "USB-C" and not was_kb_verify_reapply:
+                                            kb_verify_at = time.monotonic() + 4.0
+                                            kb_verify_desired = desired
+                                        else:
+                                            kb_verify_at = None
+                                            kb_verify_desired = None
                                     if dev_name == "mouse":
                                         idle_sec = time.monotonic() - mouse_activity["last_ts"]
                                         if info == "receiver" and idle_sec >= 3.0:
@@ -788,6 +842,9 @@ def run_daemon() -> int:
         else:
             retry_step = 0
             wait_sec = 30.0
+
+        if kb_verify_at is not None:
+            wait_sec = min(wait_sec, max(0.2, kb_verify_at - time.monotonic()))
 
         wake_event.wait(timeout=wait_sec)
         wake_event.clear()

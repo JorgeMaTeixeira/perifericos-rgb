@@ -169,6 +169,8 @@ class KeychronRGBDevice:
                     resp = os.read(self.fd, 32)
                     if resp and resp[0] == expected_cmd:
                         return list(resp)
+            except TimeoutError:
+                raise
             except OSError as exc:
                 self.close()
                 raise ConnectionError(f"Erro de comunicação HID: {exc}") from exc
@@ -215,6 +217,10 @@ class KeychronRGBDevice:
     def apply_and_save_rgb(self, eff: int, bri: int, spd: int, hue: int, sat: int) -> None:
         """Aplica todos os parâmetros RGB e grava cada campo na EEPROM (workaround da máscara VIA)."""
         with hid_lock():
+            # 1.º par limpa rgb_matrix_value_id_mask caso exista outro bit pendente;
+            # se já estiver limpa, a 2.ª escrita tem valor idêntico e é ignorada pelo wear_leveling.
+            self.set_effect(eff)
+            self.save_eeprom()
             self.set_effect(eff)
             self.save_eeprom()
             self.set_brightness(bri)
@@ -227,6 +233,10 @@ class KeychronRGBDevice:
     def disable_and_save(self) -> None:
         """Desliga o efeito RGB e grava na EEPROM para não reacender após sleep/indicadores."""
         with hid_lock():
+            # 1.º par limpa rgb_matrix_value_id_mask caso exista outro bit pendente;
+            # 2.º par garante gravação de enable=0 (wear_leveling ignora bytes iguais na cache).
+            self.set_effect(0)
+            self.save_eeprom()
             self.set_effect(0)
             self.save_eeprom()
 

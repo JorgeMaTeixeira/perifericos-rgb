@@ -7,8 +7,10 @@ from collections import deque
 import colorsys
 import json
 import os
+import select
 import sys
 import threading
+import time
 
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap
@@ -48,8 +50,14 @@ from battery_dialog import BatteryHistoryDialog
 from battery_log import format_battery_summary, record_battery
 from headphones_tab import HeadphonesTab
 from mouse_tab import MouseTab
-from shared_utils import atomic_write_json
-from via_hid import EFFECTS, KeychronRGBDevice
+from shared_utils import atomic_write_json, find_input_events
+from via_hid import (
+    DONGLE_PRODUCT_ID as KB_DONGLE_PID,
+    EFFECTS,
+    PRODUCT_ID as KB_USB_PID,
+    VENDOR_ID as KB_VID,
+    KeychronRGBDevice,
+)
 
 PROFILES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles.json")
 KB_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keyboard_state.json")
@@ -283,12 +291,17 @@ def qcolor_to_qmk_hs(color: QColor) -> tuple[int, int]:
 
 class KeychronRGBWindow(QMainWindow):
     _kbSyncCompleted = Signal(object)
+    _kbActivityDetected = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self.device = KeychronRGBDevice()
         self._syncing = False
         self._kb_sync_busy = False
+        self._kb_needs_sync = True
+        self._last_kb_activity_ts = 0.0
+        self._last_kb_bat_ts = 0.0
+        self._stop_monitors = threading.Event()
         self._last_active_effect = 1
         self._kb_battery_pct: int | None = self._load_kb_battery()
         self._kb_bat_window: deque[int] = deque(maxlen=5)
@@ -321,6 +334,7 @@ class KeychronRGBWindow(QMainWindow):
         self._color_timer.timeout.connect(self._flush_color)
 
         self._kbSyncCompleted.connect(self._on_kb_sync_completed)
+        self._kbActivityDetected.connect(self._on_kb_activity_detected)
 
         self._kb_bat_timer = QTimer(self)
         self._kb_bat_timer.setInterval(300000)  # 5 minutos para não impedir sleep 2.4G
@@ -332,6 +346,7 @@ class KeychronRGBWindow(QMainWindow):
         self._setup_tray()
         self.connect_and_sync()
         self._kb_bat_timer.start()
+        threading.Thread(target=self._monitor_kb_activity, daemon=True).start()
 
     @staticmethod
     def _make_value_spinbox(min_val: int, max_val: int, suffix: str = "") -> QSpinBox:
@@ -365,6 +380,7 @@ class KeychronRGBWindow(QMainWindow):
         title_lbl.setObjectName("title")
         self.status_lbl = QLabel("A procurar teclado...")
         self.status_lbl.setObjectName("subtitle")
+        self.status_lbl.setWordWrap(True)
         title_box.addWidget(title_lbl)
         title_box.addWidget(self.status_lbl)
 
@@ -750,7 +766,64 @@ class KeychronRGBWindow(QMainWindow):
             f"background-color: {c.name()}; border-radius: 8px; border: 1px solid #3e4554;"
         )
 
-    def connect_and_sync(self) -> None:
+    def _monitor_kb_activity(self) -> None:
+        """Deteta passivamente teclas no Keychron para reconectar/sincronizar ao acordar do sleep 2.4G."""
+        while not self._stop_monitors.is_set():
+            ev_paths = find_input_events(KB_VID, (KB_USB_PID, KB_DONGLE_PID))
+            if not ev_paths:
+                self._stop_monitors.wait(2.0)
+                continue
+            fds: list[int] = []
+            try:
+                for p in ev_paths:
+                    try:
+                        fds.append(os.open(p, os.O_RDONLY | os.O_NONBLOCK))
+                    except OSError:
+                        pass
+                if not fds:
+                    self._stop_monitors.wait(2.0)
+                    continue
+                while not self._stop_monitors.is_set():
+                    ready, _, _ = select.select(fds, [], [], 2.0)
+                    if not ready:
+                        continue
+                    got_data = False
+                    for rfd in ready:
+                        while True:
+                            try:
+                                chunk = os.read(rfd, 4096)
+                                if not chunk:
+                                    raise OSError("EOF")
+                                got_data = True
+                            except BlockingIOError:
+                                break
+                    if not got_data:
+                        continue
+                    now_m = time.monotonic()
+                    self._last_kb_activity_ts = now_m
+                    need_bat = (now_m - self._last_kb_bat_ts) >= 300.0
+                    if (not self.device.is_connected) or self._kb_needs_sync or need_bat:
+                        self._stop_monitors.wait(0.15)
+                        if not self._stop_monitors.is_set():
+                            self._kbActivityDetected.emit()
+            except OSError:
+                self._stop_monitors.wait(2.0)
+            finally:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def _on_kb_activity_detected(self) -> None:
+        if self._kb_sync_busy:
+            return
+        if not self.device.is_connected or self._kb_needs_sync:
+            self.connect_and_sync()
+        elif (time.monotonic() - self._last_kb_bat_ts) >= 300.0:
+            self._refresh_kb_battery()
+
+    def connect_and_sync(self, keep_on_sleep: bool = False) -> None:
         if self._kb_sync_busy:
             return
         self._kb_sync_busy = True
@@ -760,11 +833,26 @@ class KeychronRGBWindow(QMainWindow):
 
         def _worker() -> None:
             try:
-                path = self.device.connect()
-                state = self.device.get_state()
+                if keep_on_sleep and self.device.is_connected:
+                    state = self.device.get_state()
+                    path = self.device.path or ""
+                else:
+                    path = self.device.connect()
+                    state = self.device.get_state()
                 self._kbSyncCompleted.emit({"ok": True, "path": path, "state": state})
+            except TimeoutError as exc:
+                self._kbSyncCompleted.emit(
+                    {
+                        "ok": False,
+                        "sleeping": True,
+                        "keep_on_sleep": keep_on_sleep,
+                        "error": str(exc),
+                    }
+                )
             except Exception as exc:
-                self._kbSyncCompleted.emit({"ok": False, "error": str(exc)})
+                self._kbSyncCompleted.emit(
+                    {"ok": False, "sleeping": False, "keep_on_sleep": False, "error": str(exc)}
+                )
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -773,13 +861,23 @@ class KeychronRGBWindow(QMainWindow):
         self.reconnect_btn.setEnabled(True)
         self.refresh_btn.setEnabled(True)
         if not res.get("ok"):
+            self._kb_needs_sync = True
+            if res.get("sleeping"):
+                if not (res.get("keep_on_sleep") and self.device.is_connected):
+                    self._set_controls_enabled(False)
+                self.status_lbl.setText(
+                    "Em repouso (2.4G) — toca numa tecla para acordar e sincronizar"
+                )
+                self.status_lbl.setStyleSheet("color: #ffd60a; font-size: 12px;")
+                return
             self._set_controls_enabled(False)
             self.status_lbl.setText(
-                f"Desligado — verifica o cabo USB-C e o interruptor em 'Cable' ({res.get('error')})"
+                f"Desligado — verifica o cabo USB-C ou o dongle 2.4G ({res.get('error')})"
             )
             self.status_lbl.setStyleSheet("color: #ff6b6b; font-size: 12px;")
             return
 
+        self._kb_needs_sync = False
         path = res["path"]
         state = res["state"]
         self.status_lbl.setText(
@@ -815,7 +913,10 @@ class KeychronRGBWindow(QMainWindow):
         if not self.device.is_connected:
             if self.isVisible():
                 self.connect_and_sync()
-        else:
+        elif (
+            self.device.connection_mode == "USB-C"
+            or (time.monotonic() - self._last_kb_activity_ts) < 20.0
+        ):
             self._refresh_kb_battery()
 
     @staticmethod
@@ -935,6 +1036,7 @@ class KeychronRGBWindow(QMainWindow):
             pct = med
 
         self._kb_battery_pct = pct
+        self._last_kb_bat_ts = time.monotonic()
         self._save_kb_battery(pct)
         record_battery("keyboard", pct, is_charging)
         self._render_kb_battery(pct)
@@ -956,6 +1058,13 @@ class KeychronRGBWindow(QMainWindow):
                 notify_low_battery("Keychron V6 Max", pct)
 
     def _handle_hid_error(self, exc: Exception) -> None:
+        self._kb_needs_sync = True
+        if isinstance(exc, TimeoutError):
+            self.status_lbl.setText(
+                "Em repouso (2.4G) — toca numa tecla para acordar e sincronizar"
+            )
+            self.status_lbl.setStyleSheet("color: #ffd60a; font-size: 12px;")
+            return
         self._set_controls_enabled(False)
         self.status_lbl.setText(f"Ligação perdida: {exc}")
         self.status_lbl.setStyleSheet("color: #ff6b6b; font-size: 12px;")
@@ -1529,7 +1638,7 @@ class KeychronRGBWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
-        self.connect_and_sync()
+        self.connect_and_sync(keep_on_sleep=True)
 
     def _quit_app(self) -> None:
         self._force_quit = True
@@ -1543,6 +1652,7 @@ class KeychronRGBWindow(QMainWindow):
             return
         if self._tray:
             self._tray.hide()
+        self._stop_monitors.set()
         self.device.close()
         self.mouse_tab.close_device()
         self.headphones_tab.close_device()
