@@ -338,7 +338,7 @@ class GloriousMouseDevice:
                 rgb=rgb,
                 conn=self.conn_type,
             )
-            pacing = 0.10 if self.conn_type == "usb" else 0.05
+            pacing = 0.10 if self.conn_type == "usb" else 0.08
             req = _hidiocsfeature(64)
             try:
                 for idx, rpt in enumerate(reports):

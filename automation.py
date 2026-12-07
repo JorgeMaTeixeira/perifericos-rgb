@@ -530,7 +530,7 @@ def run_daemon() -> int:
                     mouse_activity["last_ts"] = now_m
                     if mouse_activity["pending_wake_reapply"] or idle >= 180.0:
                         mouse_activity["pending_wake_reapply"] = False
-                        time.sleep(0.3)
+                        time.sleep(0.8)
                         with state_lock:
                             if not power_state["off_pending"]:
                                 last_applied["mouse"] = None
@@ -686,6 +686,8 @@ def run_daemon() -> int:
     eeprom_synced_key: tuple[str, str] | None = None
     kb_verify_at: float | None = None
     kb_verify_desired: str | None = None
+    mouse_confirm_at: float | None = None
+    mouse_confirm_desired: str | None = None
     retry_step = 0
     backoff_schedule = (5.0, 10.0, 20.0, 30.0, 60.0)
 
@@ -703,6 +705,8 @@ def run_daemon() -> int:
             mouse_activity["pending_wake_reapply"] = False
             kb_verify_at = None
             kb_verify_desired = None
+            mouse_confirm_at = None
+            mouse_confirm_desired = None
             power_state["force_reapply"] = False
             retry_step = 0
             if files_changed:
@@ -740,6 +744,8 @@ def run_daemon() -> int:
                     last_applied[dev_name] = None
                     if dev_name == "mouse":
                         mouse_activity["pending_wake_reapply"] = False
+                        mouse_confirm_at = None
+                        mouse_confirm_desired = None
                     elif dev_name == "keyboard":
                         kb_verify_at = None
                         kb_verify_desired = None
@@ -774,6 +780,21 @@ def run_daemon() -> int:
                             if persist_kb_eeprom:
                                 eeprom_synced_key = None
                             was_kb_verify_reapply = True
+
+                was_mouse_confirm_reapply = False
+                if mouse_confirm_at is not None and time.monotonic() >= mouse_confirm_at:
+                    confirm_target = mouse_confirm_desired
+                    mouse_confirm_at = None
+                    mouse_confirm_desired = None
+                    if (
+                        cfg.get("control_mouse", True)
+                        and last_applied["mouse"] == desired
+                        and confirm_target == desired
+                        and not mouse_activity["pending_wake_reapply"]
+                    ):
+                        log.info("Rato: confirmação 2.4G; a reaplicar '%s'.", desired)
+                        last_applied["mouse"] = None
+                        was_mouse_confirm_reapply = True
 
                 force_kb_eeprom = persist_kb_eeprom and (eeprom_synced_key != sync_key)
 
@@ -815,12 +836,20 @@ def run_daemon() -> int:
                                         idle_sec = time.monotonic() - mouse_activity["last_ts"]
                                         if info == "receiver" and idle_sec >= 3.0:
                                             mouse_activity["pending_wake_reapply"] = True
+                                            mouse_confirm_at = None
+                                            mouse_confirm_desired = None
                                             log.info(
                                                 "Rato: enviado via 2.4G sem atividade recente; "
                                                 "será confirmado ao mexer no rato."
                                             )
                                         else:
                                             mouse_activity["pending_wake_reapply"] = False
+                                            if info == "receiver" and not was_mouse_confirm_reapply:
+                                                mouse_confirm_at = time.monotonic() + 3.0
+                                                mouse_confirm_desired = desired
+                                            else:
+                                                mouse_confirm_at = None
+                                                mouse_confirm_desired = None
                                 else:
                                     if not warned_offline[dev_name]:
                                         log.warning(
@@ -845,6 +874,8 @@ def run_daemon() -> int:
 
         if kb_verify_at is not None:
             wait_sec = min(wait_sec, max(0.2, kb_verify_at - time.monotonic()))
+        if mouse_confirm_at is not None:
+            wait_sec = min(wait_sec, max(0.2, mouse_confirm_at - time.monotonic()))
 
         wake_event.wait(timeout=wait_sec)
         wake_event.clear()
