@@ -100,6 +100,7 @@ class MouseState:
     speed: int = 50
     color: tuple[int, int, int] = (255, 110, 0)
     battery_pct: int | None = None
+    battery_ts: float | None = None  # quando a bateria foi lida (time.time())
     polling_rate: int = 1000
     lift_off: int = 1
     debounce: int = 2
@@ -116,6 +117,7 @@ class MouseState:
             "speed": self.speed,
             "color": list(self.color),
             "battery_pct": self.battery_pct,
+            "battery_ts": self.battery_ts,
             "polling_rate": self.polling_rate,
             "lift_off": self.lift_off,
             "debounce": self.debounce,
@@ -128,6 +130,7 @@ class MouseState:
     @classmethod
     def from_dict(cls, data: dict) -> "MouseState":
         col = data.get("color", [255, 110, 0])
+        ts = data.get("battery_ts")
         raw_stages = data.get("dpi_stages")
         stages: list[tuple[int, tuple[int, int, int]]] = []
         if isinstance(raw_stages, list) and raw_stages:
@@ -157,6 +160,7 @@ class MouseState:
             speed=int(data.get("speed", 50)),
             color=(int(col[0]), int(col[1]), int(col[2])),
             battery_pct=data.get("battery_pct"),
+            battery_ts=ts if isinstance(ts, (int, float)) else None,
             polling_rate=polling,
             lift_off=lod,
             debounce=deb,
@@ -328,7 +332,7 @@ class GloriousMouseDevice:
         speed_pct: int,
         rgb: tuple[int, int, int],
     ) -> None:
-        with hid_lock():
+        with hid_lock("mouse"):
             if self.fd is None:
                 raise ConnectionError("Rato não ligado.")
             reports = build_lighting_reports(
@@ -357,7 +361,7 @@ class GloriousMouseDevice:
         lift_off: int = 1,
         debounce: int = 2,
     ) -> None:
-        with hid_lock():
+        with hid_lock("mouse"):
             if self.fd is None:
                 raise ConnectionError("Rato não ligado.")
             reports = build_performance_reports(
@@ -380,7 +384,7 @@ class GloriousMouseDevice:
 
     def poll_battery_frame(self) -> int | None:
         """Lê frames pendentes sem bloquear e devolve a % de bateria se recebida."""
-        with hid_lock():
+        with hid_lock("mouse"):
             if self.fd is None:
                 return None
             latest_pct: int | None = None

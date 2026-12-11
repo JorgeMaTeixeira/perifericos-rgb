@@ -12,8 +12,9 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 
+from battery_logic import is_reading_fresh, saver_should_be_active
 from glorious_hid import (
     GloriousMouseDevice,
     find_glorious_mouse_event,
@@ -24,7 +25,7 @@ from shared_utils import atomic_write_json, find_input_events
 from via_hid import DONGLE_PRODUCT_ID as KB_DONGLE_PID
 from via_hid import PRODUCT_ID as KB_USB_PID
 from via_hid import VENDOR_ID as KB_VID
-from via_hid import KeychronRGBDevice
+from via_hid import KeychronRGBDevice, RGBState
 
 log = logging.getLogger("keychron-auto")
 
@@ -34,6 +35,15 @@ PROFILES_PATH = os.path.join(BASE_DIR, "profiles.json")
 KB_STATE_PATH = os.path.join(BASE_DIR, "keyboard_state.json")
 OVERRIDE_PATH = os.path.join(BASE_DIR, "automation_override.json")
 SERVICE_NAME = "keychron-rgb-auto.service"
+# Com o sinal D-Bus de bloqueio a funcionar, o estado só é reconfirmado por consulta de vez em quando.
+LOCK_POLL_SEC = 120.0
+
+# Último estado aceso que o serviço viu no teclado, para o repor tal como estava
+# (por exemplo ao desbloquear o ecrã com um override manual ativo).
+_kb_last_lit: RGBState | None = None
+_kb_last_lit_ts: float = 0.0
+# Brilho que o teclado tinha antes de a poupança RGB o limitar durante um override manual.
+_kb_pre_saver_bri: int | None = None
 
 # Coordenadas de Maia, Portugal
 MAIA_LAT = 41.2357
@@ -117,38 +127,160 @@ def save_config(cfg: dict) -> None:
     atomic_write_json(CONFIG_PATH, cfg, ensure_ascii=False)
 
 
+def low_battery_alert_settings(cfg: dict | None = None) -> tuple[bool, int]:
+    """Devolve (alerta_ativo, limite_%) da configuração, com valores seguros."""
+    cfg = cfg if cfg is not None else load_config()
+    try:
+        threshold = int(cfg.get("low_battery_threshold", 20))
+    except (TypeError, ValueError):
+        threshold = 20
+    return bool(cfg.get("low_battery_alert", True)), max(1, min(95, threshold))
+
+
 def get_current_phase(cfg: dict, now: datetime | None = None) -> str:
     night, _ = is_night_now(cfg, now=now)
     return "night" if night else "day"
 
 
-def set_manual_override(desired: str | None, cfg: dict | None = None) -> None:
-    """Regista ou limpa um override manual válido apenas até à próxima transição dia/noite."""
-    if desired is None:
-        try:
-            os.remove(OVERRIDE_PATH)
-        except FileNotFoundError:
-            pass
-        return
-    cfg = cfg or load_config()
-    atomic_write_json(
-        OVERRIDE_PATH,
-        {"desired": desired, "phase": get_current_phase(cfg), "ts": time.time()},
-        ensure_ascii=False,
-    )
+OVERRIDE_DEVICES = ("keyboard", "mouse")
+_KB_STATE_KEYS = ("effect", "brightness", "speed", "hue", "saturation")
+
+
+def _clean_kb_state(state: object) -> dict[str, int] | None:
+    """Valida o estado RGB do teclado guardado num override; None se não servir para repor luzes."""
+    if not isinstance(state, dict):
+        return None
+    try:
+        clean = {key: max(0, min(255, int(state[key]))) for key in _KB_STATE_KEYS}
+    except (KeyError, TypeError, ValueError):
+        return None
+    return clean if clean["effect"] > 0 else None
+
+
+def _clean_override_entry(entry: object) -> dict | None:
+    if not isinstance(entry, dict) or entry.get("desired") not in ("on", "off"):
+        return None
+    clean: dict = {"desired": entry["desired"]}
+    ts = entry.get("ts")
+    clean["ts"] = float(ts) if isinstance(ts, (int, float)) else 0.0
+    state = _clean_kb_state(entry.get("state")) if entry["desired"] == "on" else None
+    if state:
+        clean["state"] = state
+    return clean
 
 
 def load_manual_override() -> dict | None:
-    if not os.path.exists(OVERRIDE_PATH):
-        return None
+    """Lê o override manual: {"phase": ..., "devices": {"keyboard": {...}, "mouse": {...}}}.
+
+    Cada dispositivo tem a sua entrada ({"desired": "on"|"off", "ts": ...} e, no teclado aceso,
+    "state" com o que o utilizador escolheu). Um ficheiro do formato antigo, com um único
+    "desired", vale para os dois dispositivos.
+    """
     try:
         with open(OVERRIDE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict) and data.get("desired") in ("on", "off"):
-            return data
     except (OSError, json.JSONDecodeError):
-        pass
-    return None
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("devices")
+    if not isinstance(raw, dict):
+        raw = {name: {"desired": data.get("desired"), "ts": data.get("ts")} for name in OVERRIDE_DEVICES}
+    devices = {}
+    for name in OVERRIDE_DEVICES:
+        entry = _clean_override_entry(raw.get(name))
+        if entry:
+            devices[name] = entry
+    if not devices:
+        return None
+    return {"phase": data.get("phase"), "devices": devices}
+
+
+def set_manual_override(
+    desired: str | None,
+    cfg: dict | None = None,
+    device: str | None = None,
+    state: dict | None = None,
+) -> None:
+    """Regista ou limpa um override manual, válido apenas até à próxima transição dia/noite.
+
+    `device` ("keyboard" ou "mouse") limita o override a esse dispositivo; sem ele, vale para
+    os dois. `state` guarda as luzes que o utilizador escolheu no teclado, para o serviço as
+    poder repor depois de um bloqueio de ecrã, suspensão ou reinício.
+    """
+    targets = (device,) if device else OVERRIDE_DEVICES
+    current = load_manual_override()
+    if desired is None:
+        remaining = {} if device is None or current is None else dict(current["devices"])
+        remaining.pop(device, None)
+        if not remaining:
+            try:
+                os.remove(OVERRIDE_PATH)
+            except FileNotFoundError:
+                pass
+            return
+        if current is not None and remaining == current["devices"]:
+            return
+        atomic_write_json(
+            OVERRIDE_PATH,
+            {"phase": current["phase"], "ts": time.time(), "devices": remaining},
+            ensure_ascii=False,
+        )
+        return
+
+    cfg = cfg or load_config()
+    phase = get_current_phase(cfg)
+    # Um override de outra fase já caducou: não se aproveita nada dele.
+    devices = dict(current["devices"]) if current and current.get("phase") == phase else {}
+    now = time.time()
+    changed = False
+    for name in targets:
+        entry: dict = {"desired": desired}
+        kb_state = _clean_kb_state(state) if (name == "keyboard" and desired == "on") else None
+        if kb_state:
+            entry["state"] = kb_state
+        old = devices.get(name)
+        if old is not None and {k: v for k, v in old.items() if k != "ts"} == entry:
+            # Já está registado: reescrever só faria o serviço olhar para o ficheiro sem necessidade.
+            continue
+        entry["ts"] = now
+        devices[name] = entry
+        changed = True
+    if not changed:
+        return
+    atomic_write_json(
+        OVERRIDE_PATH, {"phase": phase, "ts": now, "devices": devices}, ensure_ascii=False
+    )
+
+
+def plan_devices(
+    cfg: dict, locked: bool, night: bool, override: dict | None
+) -> dict[str, tuple[str, str]]:
+    """Decide, por dispositivo controlado, (estado pretendido, origem da decisão).
+
+    A origem é "lock" (ecrã bloqueado), "override" (escolha manual na app) ou "auto"
+    (horário dia/noite). Um dispositivo sem nada a impor não aparece no resultado.
+    """
+    entries = override["devices"] if override else {}
+    plan: dict[str, tuple[str, str]] = {}
+    for name in OVERRIDE_DEVICES:
+        if not cfg.get(f"control_{name}", True):
+            continue
+        if locked:
+            # O override manual mantém-se: ao desbloquear as luzes voltam como estavam.
+            plan[name] = ("off", "lock")
+        elif name in entries:
+            plan[name] = (str(entries[name]["desired"]), "override")
+        elif night:
+            plan[name] = ("on", "auto")
+        elif cfg.get("turn_off_during_day", True):
+            plan[name] = ("off", "auto")
+    return plan
+
+
+def _applied_key(desired: str, source: str) -> tuple[str, bool]:
+    """Identifica o que foi aplicado: 'on' por override manual não é o mesmo que 'on' do perfil."""
+    return desired, (desired == "on" and source == "override")
 
 
 def load_profile(name: str) -> dict[str, int] | None:
@@ -165,20 +297,23 @@ def load_profile(name: str) -> dict[str, int] | None:
     return None
 
 
-def _parse_hhmm(hhmm: str, ref: datetime) -> datetime:
-    try:
-        h, m = map(int, hhmm.strip().split(":"))
-        return ref.replace(hour=h, minute=m, second=0, microsecond=0)
-    except Exception:
-        return ref.replace(hour=18, minute=0, second=0, microsecond=0)
+def _parse_hhmm(hhmm: object, ref: datetime, fallback: str) -> datetime:
+    """Converte "HH:MM" numa hora do dia de `ref`; um valor inválido cai para `fallback`."""
+    for candidate in (hhmm, fallback):
+        try:
+            h, m = map(int, str(candidate).strip().split(":"))
+            return ref.replace(hour=h, minute=m, second=0, microsecond=0)
+        except (ValueError, TypeError):
+            continue
+    return ref.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def is_night_now(cfg: dict, now: datetime | None = None) -> tuple[bool, str]:
     now = now or datetime.now().astimezone()
     mode = cfg.get("mode", "sunset")
     if mode == "fixed":
-        start = _parse_hhmm(cfg.get("start_time", "18:00"), now)
-        end = _parse_hhmm(cfg.get("end_time", "07:30"), now)
+        start = _parse_hhmm(cfg.get("start_time"), now, DEFAULT_CONFIG["start_time"])
+        end = _parse_hhmm(cfg.get("end_time"), now, DEFAULT_CONFIG["end_time"])
         if start <= end:
             night = start <= now < end
         else:
@@ -190,7 +325,8 @@ def is_night_now(cfg: dict, now: datetime | None = None) -> tuple[bool, str]:
     return night, f"Nascer {sunrise.strftime('%H:%M')} · Pôr do sol {sunset.strftime('%H:%M')}"
 
 
-def is_screen_locked() -> bool:
+def query_screen_locked() -> bool | None:
+    """Pergunta ao GNOME se o ecrã está bloqueado; None se não for possível saber."""
     try:
         res = subprocess.run(
             [
@@ -208,9 +344,15 @@ def is_screen_locked() -> bool:
             text=True,
             timeout=2,
         )
-        return "true" in res.stdout.lower()
     except Exception:
-        return False
+        return None
+    if res.returncode != 0:
+        return None
+    return "true" in res.stdout.lower()
+
+
+def is_screen_locked() -> bool:
+    return bool(query_screen_locked())
 
 
 def _send_notification(icon: str, title: str, body: str) -> None:
@@ -242,6 +384,14 @@ def notify_full_battery(device_name: str) -> None:
     )
 
 
+def notify_battery_event(event: str | None, device_name: str, pct: int) -> None:
+    """Mostra o aviso correspondente a um evento de BatteryAlerts ("low", "full" ou None)."""
+    if event == "low":
+        notify_low_battery(device_name, pct)
+    elif event == "full":
+        notify_full_battery(device_name)
+
+
 def is_service_active() -> bool:
     try:
         res = subprocess.run(
@@ -271,16 +421,38 @@ def set_service_enabled(enabled: bool) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def _load_kb_battery_pct() -> int | None:
-    if os.path.exists(KB_STATE_PATH):
-        try:
-            with open(KB_STATE_PATH, "r", encoding="utf-8") as f:
-                pct = json.load(f).get("battery_pct")
-            if isinstance(pct, int) and 0 <= pct <= 100:
-                return pct
-        except (OSError, json.JSONDecodeError, TypeError):
-            pass
+def _fresh_kb_battery_pct() -> int | None:
+    """Última bateria do teclado lida pela app, ou None se não existir ou já for antiga."""
+    try:
+        with open(KB_STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        pct = data.get("battery_pct")
+        ts = data.get("ts")
+        if not isinstance(ts, (int, float)):
+            # Ficheiro de uma versão anterior: a app reescreve-o a cada leitura.
+            ts = os.path.getmtime(KB_STATE_PATH)
+    except (OSError, json.JSONDecodeError, TypeError, AttributeError):
+        return None
+    if isinstance(pct, int) and 0 <= pct <= 100 and is_reading_fresh(ts):
+        return pct
     return None
+
+
+def _battery_saver_wanted(cfg: dict, currently: dict[str, bool]) -> dict[str, bool]:
+    """Decide, por dispositivo, se a poupança RGB deve estar ativa com as leituras recentes."""
+    enabled = bool(cfg.get("battery_saver_enabled", False))
+    try:
+        threshold = int(cfg.get("battery_saver_threshold", 20))
+    except (TypeError, ValueError):
+        threshold = 20
+    mouse_st = load_mouse_state()
+    mouse_pct = mouse_st.battery_pct if is_reading_fresh(mouse_st.battery_ts) else None
+    return {
+        "keyboard": saver_should_be_active(
+            enabled, _fresh_kb_battery_pct(), threshold, currently["keyboard"]
+        ),
+        "mouse": saver_should_be_active(enabled, mouse_pct, threshold, currently["mouse"]),
+    }
 
 
 def _apply_keyboard(
@@ -288,12 +460,27 @@ def _apply_keyboard(
     cfg: dict,
     persist_eeprom: bool = False,
     force_eeprom_sync: bool = False,
+    keep_current: bool = False,
+    saver: bool = False,
+    restore: dict | None = None,
 ) -> tuple[bool, str]:
-    """Aplica 'on' ou 'off' ao teclado. Devolve (sucesso, connection_mode)."""
+    """Aplica 'on' ou 'off' ao teclado. Devolve (sucesso, connection_mode).
+
+    `restore` é a entrada do override manual do teclado; o seu "state" serve para repor as
+    luzes escolhidas pelo utilizador quando o teclado está apagado (bloqueio, sleep, reinício).
+
+    Com keep_current (override manual), 'on' só garante que as luzes estão acesas:
+    se o teclado já tiver um efeito ativo, não lhe impõe o perfil noturno.
+    Com saver (bateria fraca em 2.4G), 'on' limita o brilho ao valor de poupança.
+    """
+    global _kb_last_lit, _kb_last_lit_ts, _kb_pre_saver_bri
     dev = KeychronRGBDevice()
     try:
         dev.connect()
         state = dev.get_state()
+        if state.effect != 0:
+            _kb_last_lit = state
+            _kb_last_lit_ts = time.time()
         if desired == "off":
             if state.effect != 0 or (persist_eeprom and force_eeprom_sync):
                 if persist_eeprom:
@@ -304,6 +491,35 @@ def _apply_keyboard(
                 log.debug("Teclado: já desligado (%s)", dev.connection_mode)
                 return True, dev.connection_mode
         else:
+            saver_on = saver and dev.connection_mode != "USB-C"
+            saver_raw = round(int(cfg.get("battery_saver_brightness_pct", 15)) * 255 / 100)
+            if keep_current and state.effect != 0:
+                # Mantém o que o utilizador escolheu; a poupança só mexe no brilho.
+                target_bri = _override_brightness(state.brightness, saver_on, saver_raw)
+                if target_bri != state.brightness:
+                    dev.set_brightness(target_bri)
+                    log.info(
+                        "Teclado: override manual; brilho ajustado pela poupança RGB (%s)",
+                        dev.connection_mode,
+                    )
+                else:
+                    log.debug(
+                        "Teclado: override manual; mantido o estado atual (%s)",
+                        dev.connection_mode,
+                    )
+                return True, dev.connection_mode
+            lit = _override_restore_state(restore) if keep_current else None
+            if lit is not None:
+                # Apagado por um bloqueio de ecrã ou pelo sleep: volta ao que o utilizador tinha.
+                dev.set_effect(lit["effect"])
+                dev.set_brightness(_override_brightness(lit["brightness"], saver_on, saver_raw))
+                dev.set_speed(lit["speed"])
+                dev.set_color(lit["hue"], lit["saturation"])
+                log.info(
+                    "Teclado: override manual; repostas as luzes como estavam (%s)",
+                    dev.connection_mode,
+                )
+                return True, dev.connection_mode
             prof = load_profile(cfg.get("night_profile", "")) or {
                 "effect": 1,
                 "brightness": 51,
@@ -317,16 +533,13 @@ def _apply_keyboard(
             hue = int(prof.get("hue", 21))
             sat = int(prof.get("saturation", 255))
 
+            _kb_pre_saver_bri = None  # fora do override manda o brilho do perfil
             bri = base_bri
             saver_active = False
-            if cfg.get("battery_saver_enabled", False) and dev.connection_mode != "USB-C":
-                kb_pct = _load_kb_battery_pct()
-                threshold = int(cfg.get("battery_saver_threshold", 20))
-                if kb_pct is not None and kb_pct <= threshold:
-                    saver_raw = round(int(cfg.get("battery_saver_brightness_pct", 15)) * 255 / 100)
-                    if saver_raw < bri:
-                        bri = saver_raw
-                        saver_active = True
+            if saver_on:
+                if saver_raw < bri:
+                    bri = saver_raw
+                    saver_active = True
 
             needs_ram_update = (
                 state.effect != eff
@@ -360,6 +573,33 @@ def _apply_keyboard(
         dev.close()
 
 
+def _override_restore_state(restore: dict | None) -> dict[str, int] | None:
+    """Luzes a repor num teclado apagado durante um override manual.
+
+    Usa o mais recente de dois registos: o que a app guardou no override e o último estado
+    aceso que o serviço leu do teclado (apanha alterações feitas nas teclas do próprio teclado).
+    """
+    saved = restore.get("state") if isinstance(restore, dict) else None
+    saved_ts = float(restore.get("ts", 0.0)) if saved else 0.0
+    if _kb_last_lit is not None and (not saved or _kb_last_lit_ts >= saved_ts):
+        return {key: int(getattr(_kb_last_lit, key)) for key in _KB_STATE_KEYS}
+    return dict(saved) if saved else None
+
+
+def _override_brightness(current: int, saver_on: bool, saver_raw: int) -> int:
+    """Brilho a usar durante um override manual: limitado na poupança, reposto quando ela termina."""
+    global _kb_pre_saver_bri
+    if saver_on:
+        if current > saver_raw:
+            _kb_pre_saver_bri = current
+            return saver_raw
+        return current
+    if _kb_pre_saver_bri is not None:
+        original, _kb_pre_saver_bri = _kb_pre_saver_bri, None
+        return max(current, original)
+    return current
+
+
 def _verify_keyboard_state(desired: str) -> bool | None:
     """Lê o estado atual do teclado (sem escrever) e verifica se corresponde a 'on'/'off'."""
     dev = KeychronRGBDevice()
@@ -373,8 +613,15 @@ def _verify_keyboard_state(desired: str) -> bool | None:
         dev.close()
 
 
-def _apply_mouse(desired: str, cfg: dict | None = None) -> tuple[bool, str]:
-    """Aplica 'on' ou 'off' ao rato. Devolve (sucesso, conn_type)."""
+def _apply_mouse(
+    desired: str, cfg: dict | None = None, use_profile: bool = True, saver: bool = False
+) -> tuple[bool, str]:
+    """Aplica 'on' ou 'off' ao rato. Devolve (sucesso, conn_type).
+
+    Com use_profile=False (override manual), 'on' usa o estado guardado pelo utilizador
+    em vez da secção 'mouse' do perfil noturno.
+    Com saver (bateria fraca em 2.4G), 'on' limita o brilho ao valor de poupança.
+    """
     cfg = cfg or {}
     mdev = GloriousMouseDevice()
     try:
@@ -388,7 +635,7 @@ def _apply_mouse(desired: str, cfg: dict | None = None) -> tuple[bool, str]:
             st.effect = 0
             save_mouse_state(st)
         else:
-            prof = load_profile(cfg.get("night_profile", ""))
+            prof = load_profile(cfg.get("night_profile", "")) if use_profile else None
             mprof = prof.get("mouse") if isinstance(prof, dict) else None
             if isinstance(mprof, dict):
                 eff = int(mprof.get("effect", st.last_active_effect or 4))
@@ -402,11 +649,8 @@ def _apply_mouse(desired: str, cfg: dict | None = None) -> tuple[bool, str]:
                 spd = st.speed
                 col = st.color
             applied_bri = bri
-            if cfg.get("battery_saver_enabled", False) and conn_type == "receiver":
-                threshold = int(cfg.get("battery_saver_threshold", 20))
-                if st.battery_pct is not None and st.battery_pct <= threshold:
-                    saver_bri = int(cfg.get("battery_saver_brightness_pct", 15))
-                    applied_bri = min(bri, saver_bri)
+            if saver and conn_type == "receiver":
+                applied_bri = min(bri, int(cfg.get("battery_saver_brightness_pct", 15)))
             mdev.set_lighting(eff, applied_bri, spd, col)
             st.effect = eff
             if eff > 0:
@@ -418,8 +662,8 @@ def _apply_mouse(desired: str, cfg: dict | None = None) -> tuple[bool, str]:
         log.info("Rato: aplicado '%s' (%s)", desired, conn_type)
         return True, conn_type
     except Exception as exc:
-        log.warning("Rato: falha ao aplicar '%s' (%s)", desired, exc)
-        return False, ""
+        log.debug("Rato: falha ao aplicar '%s' (%s)", desired, exc)
+        return False, str(exc)
     finally:
         mdev.close()
 
@@ -430,8 +674,16 @@ def _apply_desired_state(
     targets: set[str] | None = None,
     persist_kb_eeprom: bool = False,
     force_kb_eeprom_sync: bool = False,
+    manual_override: bool = False,
+    saver: dict[str, bool] | None = None,
+    kb_restore: dict | None = None,
 ) -> dict[str, tuple[bool, str]]:
-    """Aplica 'on' ou 'off' aos periféricos pedidos e devolve (ok, info) por dispositivo."""
+    """Aplica 'on' ou 'off' aos periféricos pedidos e devolve (ok, info) por dispositivo.
+
+    Com manual_override, 'on' respeita o que o utilizador escolheu na app em vez do perfil noturno.
+    `saver` indica, por dispositivo, se a poupança RGB por bateria fraca está ativa.
+    """
+    saver = saver or {}
     wanted = targets if targets is not None else {"keyboard", "mouse"}
     results: dict[str, tuple[bool, str]] = {}
 
@@ -441,10 +693,15 @@ def _apply_desired_state(
             cfg,
             persist_eeprom=persist_kb_eeprom,
             force_eeprom_sync=force_kb_eeprom_sync,
+            keep_current=manual_override,
+            saver=saver.get("keyboard", False),
+            restore=kb_restore,
         )
 
     if "mouse" in wanted and cfg.get("control_mouse", True):
-        results["mouse"] = _apply_mouse(desired, cfg)
+        results["mouse"] = _apply_mouse(
+            desired, cfg, use_profile=not manual_override, saver=saver.get("mouse", False)
+        )
 
     return results
 
@@ -491,8 +748,17 @@ def run_daemon() -> int:
 
     wake_event = threading.Event()
     state_lock = threading.Lock()
-    power_state = {"off_pending": False, "force_reapply": False, "screen_locked": is_screen_locked()}
-    last_applied: dict[str, str | None] = {"keyboard": None, "mouse": None}
+    # Próprio do estado de bloqueio: o state_lock fica preso durante os envios aos dispositivos.
+    screen_lock = threading.Lock()
+    power_state = {
+        "off_pending": False,
+        "force_reapply": False,
+        "screen_locked": is_screen_locked(),
+        "lock_signal": False,  # True quando o sinal D-Bus de bloqueio está subscrito
+        "lock_seq": 0,  # incrementado a cada sinal, para não o sobrepor com uma consulta atrasada
+    }
+    # Por dispositivo: _applied_key do último estado aplicado com sucesso (None = por aplicar).
+    last_applied: dict[str, tuple[str, bool] | None] = {"keyboard": None, "mouse": None}
     mouse_activity = {"last_ts": 0.0, "pending_wake_reapply": False}
     kb_activity = {"last_ts": 0.0}
     warned_offline: dict[str, bool] = {"keyboard": False, "mouse": False}
@@ -510,7 +776,11 @@ def run_daemon() -> int:
         return got_data
 
     def monitor_mouse_activity() -> None:
-        """Deteta movimento/clique no rato 2.4G para reaplicar iluminação ao acordar."""
+        """Deteta movimento/clique no rato 2.4G para repetir um envio feito com ele a dormir.
+
+        O rato repõe sozinho a iluminação quando acorda; só é preciso reenviar se o último
+        comando tiver sido enviado sem atividade recente (pode não ter chegado ao rato).
+        """
         while True:
             ev_path = find_glorious_mouse_event()
             if not ev_path:
@@ -525,16 +795,14 @@ def run_daemon() -> int:
                         continue
                     if not _drain_fd(fd):
                         continue
-                    now_m = time.monotonic()
-                    idle = now_m - mouse_activity["last_ts"]
-                    mouse_activity["last_ts"] = now_m
-                    if mouse_activity["pending_wake_reapply"] or idle >= 180.0:
+                    mouse_activity["last_ts"] = time.monotonic()
+                    if mouse_activity["pending_wake_reapply"]:
                         mouse_activity["pending_wake_reapply"] = False
                         time.sleep(0.8)
                         with state_lock:
                             if not power_state["off_pending"]:
                                 last_applied["mouse"] = None
-                        log.info("Rato: atividade detetada após inatividade; a reaplicar iluminação.")
+                        log.info("Rato: acordou com um envio por confirmar; a reaplicar iluminação.")
                         wake_event.set()
             except OSError:
                 time.sleep(2.0)
@@ -597,18 +865,33 @@ def run_daemon() -> int:
 
             gi.require_version("Gio", "2.0")
             from gi.repository import Gio, GLib
-        except Exception:
+        except Exception as exc:
+            log.warning(
+                "PyGObject (python3-gi) indisponível (%s): as luzes não são apagadas antes de "
+                "suspender/desligar e o bloqueio de ecrã só é detetado por consulta periódica.",
+                exc,
+            )
             return
 
         try:
             sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-        except Exception:
+        except Exception as exc:
             sys_bus = None
+            log.warning(
+                "D-Bus de sistema indisponível (%s): as luzes não são apagadas antes de "
+                "suspender/desligar.",
+                exc,
+            )
 
         try:
             sess_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        except Exception:
+        except Exception as exc:
             sess_bus = None
+            log.warning(
+                "D-Bus de sessão indisponível (%s): o bloqueio de ecrã só é detetado por "
+                "consulta periódica.",
+                exc,
+            )
 
         inhibit_fd: int | None = (
             _acquire_logind_inhibit(sys_bus, Gio, GLib) if sys_bus is not None else None
@@ -627,7 +910,7 @@ def run_daemon() -> int:
                         results = _apply_desired_state("off", cfg)
                         for dev_name, (ok, _info) in results.items():
                             if ok:
-                                last_applied[dev_name] = "off"
+                                last_applied[dev_name] = _applied_key("off", "auto")
                 if inhibit_fd is not None:
                     try:
                         os.close(inhibit_fd)
@@ -644,7 +927,9 @@ def run_daemon() -> int:
         def on_screensaver_active(
             _conn: object, _sender: str, _path: str, _iface: str, _signal: str, params: object
         ) -> None:
-            power_state["screen_locked"] = bool(params.unpack()[0])
+            with screen_lock:
+                power_state["screen_locked"] = bool(params.unpack()[0])
+                power_state["lock_seq"] += 1
             wake_event.set()
 
         if sys_bus is not None:
@@ -669,6 +954,7 @@ def run_daemon() -> int:
                 Gio.DBusSignalFlags.NONE,
                 on_screensaver_active,
             )
+            power_state["lock_signal"] = True
 
         GLib.MainLoop().run()
 
@@ -690,6 +976,8 @@ def run_daemon() -> int:
     mouse_confirm_desired: str | None = None
     retry_step = 0
     backoff_schedule = (5.0, 10.0, 20.0, 30.0, 60.0)
+    saver_state: dict[str, bool] = {"keyboard": False, "mouse": False}
+    last_lock_poll = time.monotonic()
 
     while True:
         cfg = load_config()
@@ -699,8 +987,11 @@ def run_daemon() -> int:
             _safe_mtime(OVERRIDE_PATH),
         )
         files_changed = mtimes != last_mtimes
-        if files_changed or power_state["force_reapply"]:
-            last_mtimes = mtimes
+        # Mudanças só no override não obrigam a reaplicar tudo: cada dispositivo reage à sua
+        # própria entrada (ver _applied_key), para um ajuste no teclado não reenviar o rato.
+        settings_changed = mtimes[:2] != last_mtimes[:2]
+        last_mtimes = mtimes
+        if settings_changed or power_state["force_reapply"]:
             last_applied = {"keyboard": None, "mouse": None}
             mouse_activity["pending_wake_reapply"] = False
             kb_verify_at = None
@@ -709,14 +1000,26 @@ def run_daemon() -> int:
             mouse_confirm_desired = None
             power_state["force_reapply"] = False
             retry_step = 0
-            if files_changed:
-                eeprom_synced_key = None
+        if files_changed:
+            eeprom_synced_key = None
 
         still_pending = False
         if cfg.get("enabled", True) and not power_state["off_pending"]:
-            locked = cfg.get("turn_off_on_lock", True) and bool(
-                power_state["screen_locked"] or is_screen_locked()
-            )
+            locked = False
+            if cfg.get("turn_off_on_lock", True):
+                # O sinal D-Bus mantém o estado atualizado; a consulta (que lança um processo)
+                # só serve de recurso sem sinal e de reconfirmação ocasional.
+                now_lock = time.monotonic()
+                if not power_state["lock_signal"] or now_lock - last_lock_poll >= LOCK_POLL_SEC:
+                    last_lock_poll = now_lock
+                    with screen_lock:
+                        seq_before = power_state["lock_seq"]
+                    polled = query_screen_locked()
+                    with screen_lock:
+                        if polled is not None and power_state["lock_seq"] == seq_before:
+                            power_state["screen_locked"] = polled
+                with screen_lock:
+                    locked = bool(power_state["screen_locked"])
             phase = get_current_phase(cfg)
             night = phase == "night"
 
@@ -725,19 +1028,9 @@ def run_daemon() -> int:
                 set_manual_override(None)
                 override = None
 
-            use_override = False
-            if locked:
-                desired = "off"
-                set_manual_override(None)
-            elif override is not None:
-                desired = str(override["desired"])
-                use_override = True
-            elif night:
-                desired = "on"
-            elif cfg.get("turn_off_during_day", True):
-                desired = "off"
-            else:
-                desired = None
+            # Cada dispositivo tem o seu estado pretendido: um override no teclado não toca no rato.
+            plan = plan_devices(cfg, locked, night, override)
+            keys = {name: _applied_key(*plan[name]) for name in plan}
 
             for dev_name in ("keyboard", "mouse"):
                 if not cfg.get(f"control_{dev_name}", True):
@@ -750,31 +1043,41 @@ def run_daemon() -> int:
                         kb_verify_at = None
                         kb_verify_desired = None
 
-            if desired is not None:
+            if any(desired == "on" for desired, _source in plan.values()):
+                # Bateria passou o limite de poupança (ou recuperou): reaplica o brilho desse dispositivo.
+                for dev_name, want in _battery_saver_wanted(cfg, saver_state).items():
+                    if want != saver_state[dev_name]:
+                        saver_state[dev_name] = want
+                        if dev_name in keys and keys[dev_name][0] == "on" and last_applied[dev_name] == keys[dev_name]:
+                            last_applied[dev_name] = None
+                            log.info(
+                                "%s: poupança RGB %s; a reaplicar brilho.",
+                                "Teclado" if dev_name == "keyboard" else "Rato",
+                                "ativada" if want else "desativada",
+                            )
+
+            if plan:
                 # Só grava na EEPROM do teclado em transições normais Dia/Noite (nunca em lock/override)
-                persist_kb_eeprom = (not locked) and (not use_override)
-                sync_key = (phase, desired)
+                persist_kb_eeprom = "keyboard" in plan and plan["keyboard"][1] == "auto"
+                sync_key = (phase, plan["keyboard"][0]) if "keyboard" in plan else None
 
                 was_kb_verify_reapply = False
                 if kb_verify_at is not None and time.monotonic() >= kb_verify_at:
                     verify_target = kb_verify_desired
                     kb_verify_at = None
                     kb_verify_desired = None
-                    if (
-                        cfg.get("control_keyboard", True)
-                        and last_applied["keyboard"] == desired
-                        and verify_target == desired
-                    ):
+                    kb_key = keys.get("keyboard")
+                    if kb_key is not None and last_applied["keyboard"] == kb_key and verify_target == kb_key:
                         with state_lock:
                             if not power_state["off_pending"]:
-                                ok_state = _verify_keyboard_state(desired)
+                                ok_state = _verify_keyboard_state(kb_key[0])
                             else:
                                 ok_state = None
                         if ok_state is False:
                             log.info(
                                 "Teclado: estado revertido após reconexão/indicador 2.4G; "
                                 "a reaplicar '%s'.",
-                                desired,
+                                kb_key[0],
                             )
                             last_applied["keyboard"] = None
                             if persist_kb_eeprom:
@@ -786,34 +1089,40 @@ def run_daemon() -> int:
                     confirm_target = mouse_confirm_desired
                     mouse_confirm_at = None
                     mouse_confirm_desired = None
+                    mouse_key = keys.get("mouse")
                     if (
-                        cfg.get("control_mouse", True)
-                        and last_applied["mouse"] == desired
-                        and confirm_target == desired
+                        mouse_key is not None
+                        and last_applied["mouse"] == mouse_key
+                        and confirm_target == mouse_key
                         and not mouse_activity["pending_wake_reapply"]
                     ):
-                        log.info("Rato: confirmação 2.4G; a reaplicar '%s'.", desired)
+                        log.info("Rato: confirmação 2.4G; a reaplicar '%s'.", mouse_key[0])
                         last_applied["mouse"] = None
                         was_mouse_confirm_reapply = True
 
                 force_kb_eeprom = persist_kb_eeprom and (eeprom_synced_key != sync_key)
 
-                pending = {
-                    dev_name
-                    for dev_name in ("keyboard", "mouse")
-                    if cfg.get(f"control_{dev_name}", True) and last_applied[dev_name] != desired
-                }
+                pending = [name for name in keys if last_applied[name] != keys[name]]
                 if pending:
                     with state_lock:
                         if not power_state["off_pending"]:
-                            results = _apply_desired_state(
-                                desired,
-                                cfg,
-                                targets=pending,
-                                persist_kb_eeprom=persist_kb_eeprom,
-                                force_kb_eeprom_sync=force_kb_eeprom,
-                            )
+                            results: dict[str, tuple[bool, str]] = {}
+                            for dev_name in pending:
+                                dev_desired, dev_source = plan[dev_name]
+                                results.update(
+                                    _apply_desired_state(
+                                        dev_desired,
+                                        cfg,
+                                        targets={dev_name},
+                                        persist_kb_eeprom=persist_kb_eeprom,
+                                        force_kb_eeprom_sync=force_kb_eeprom,
+                                        manual_override=dev_source == "override",
+                                        saver=saver_state,
+                                        kb_restore=(override or {}).get("devices", {}).get("keyboard"),
+                                    )
+                                )
                             for dev_name, (ok, info) in results.items():
+                                desired = plan[dev_name][0]
                                 if ok:
                                     if warned_offline[dev_name]:
                                         log.info(
@@ -822,19 +1131,23 @@ def run_daemon() -> int:
                                             desired,
                                         )
                                         warned_offline[dev_name] = False
-                                    last_applied[dev_name] = desired
+                                    last_applied[dev_name] = keys[dev_name]
                                     if dev_name == "keyboard":
                                         if persist_kb_eeprom:
                                             eeprom_synced_key = sync_key
                                         if info != "USB-C" and not was_kb_verify_reapply:
                                             kb_verify_at = time.monotonic() + 4.0
-                                            kb_verify_desired = desired
+                                            kb_verify_desired = keys[dev_name]
                                         else:
                                             kb_verify_at = None
                                             kb_verify_desired = None
                                     if dev_name == "mouse":
                                         idle_sec = time.monotonic() - mouse_activity["last_ts"]
-                                        if info == "receiver" and idle_sec >= 3.0:
+                                        if (
+                                            info == "receiver"
+                                            and idle_sec >= 3.0
+                                            and not was_mouse_confirm_reapply
+                                        ):
                                             mouse_activity["pending_wake_reapply"] = True
                                             mouse_confirm_at = None
                                             mouse_confirm_desired = None
@@ -846,7 +1159,7 @@ def run_daemon() -> int:
                                             mouse_activity["pending_wake_reapply"] = False
                                             if info == "receiver" and not was_mouse_confirm_reapply:
                                                 mouse_confirm_at = time.monotonic() + 3.0
-                                                mouse_confirm_desired = desired
+                                                mouse_confirm_desired = keys[dev_name]
                                             else:
                                                 mouse_confirm_at = None
                                                 mouse_confirm_desired = None
@@ -860,14 +1173,12 @@ def run_daemon() -> int:
                                         )
                                         warned_offline[dev_name] = True
 
-                still_pending = any(
-                    cfg.get(f"control_{dev_name}", True) and last_applied[dev_name] != desired
-                    for dev_name in ("keyboard", "mouse")
-                )
+                still_pending = any(last_applied[name] != keys[name] for name in keys)
 
+        backoff: float | None = None
         if still_pending:
-            wait_sec = backoff_schedule[min(retry_step, len(backoff_schedule) - 1)]
-            retry_step += 1
+            backoff = backoff_schedule[min(retry_step, len(backoff_schedule) - 1)]
+            wait_sec = backoff
         else:
             retry_step = 0
             wait_sec = 30.0
@@ -877,8 +1188,10 @@ def run_daemon() -> int:
         if mouse_confirm_at is not None:
             wait_sec = min(wait_sec, max(0.2, mouse_confirm_at - time.monotonic()))
 
-        wake_event.wait(timeout=wait_sec)
+        woken = wake_event.wait(timeout=wait_sec)
         wake_event.clear()
+        if backoff is not None and not woken and wait_sec >= backoff:
+            retry_step += 1
 
 
 if __name__ == "__main__":

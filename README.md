@@ -12,16 +12,19 @@ Aplicação desktop nativa em tema escuro (**PySide6**) para controlar a ilumina
 ## Requisitos
 
 - Linux com **Python 3.10+** (compilado com suporte `AF_BLUETOOTH` / `BTPROTO_RFCOMM`) e **PySide6**
+- **PyGObject** (`python3-gi`) para o serviço de automação detetar o bloqueio de ecrã e apagar as luzes antes de suspender/desligar. Sem ele o serviço funciona, mas avisa no log e perde essas duas funções.
 - **BlueZ** (`bluetoothctl`) e **PipeWire / PulseAudio** (`pactl`) para os **REDMI Headphones Neo**
-- Regras `udev` com permissão de leitura/escrita em `/dev/hidraw*` para:
-  - **Keychron** (`idVendor == "3434"`)
-  - **Glorious Model I 2** (`idVendor == "093a"`)
+- Regras `udev` para o **Keychron** (`idVendor == "3434"`) e o **Glorious Model I 2** (`idVendor == "093a"`):
+  - leitura/escrita em `/dev/hidraw*` (enviar comandos e ler a bateria);
+  - leitura em `/dev/input/event*` (saber quando o teclado ou o rato acordam).
 
-Exemplo de regra `/etc/udev/rules.d/99-perifericos-rgb.rules`:
+Regras em `/etc/udev/rules.d/99-perifericos-rgb.rules` (o `install.sh` cria-as):
 
 ```udev
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3434", MODE="0660", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="093a", MODE="0660", TAG+="uaccess"
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{idVendor}=="3434", TAG+="uaccess"
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{idVendor}=="093a", TAG+="uaccess"
 ```
 
 Recarregar regras:
@@ -29,6 +32,8 @@ Recarregar regras:
 ```bash
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
+
+> **Nota de privacidade (regras `event*`):** estas duas regras deixam qualquer programa da tua sessão ler as teclas e os movimentos destes dois dispositivos, coisa que normalmente exige o grupo `input` ou root. A app e o serviço só as usam para saber *que* houve atividade (nunca leem *quais* teclas), porque é a única forma de reagir ao acordar em 2.4G sem interrogar o teclado periodicamente, o que o impediria de dormir e gastaria bateria. Se não quiseres esta permissão, remove as duas linhas `event*`: tudo continua a funcionar, mas as luzes e a bateria só são atualizadas nas verificações periódicas.
 
 ---
 
@@ -39,7 +44,13 @@ chmod +x install.sh
 ./install.sh
 ```
 
-O script instala as dependências, configura as regras `udev`, cria o atalho no menu de aplicações e ativa o serviço silencioso `systemd --user`.
+O script instala as dependências (PySide6 e PyGObject), configura as regras `udev`, cria o atalho no menu de aplicações e ativa o serviço silencioso `systemd --user`.
+
+Depois de atualizar o código, reinicia o serviço e a app para usarem a versão nova:
+
+```bash
+systemctl --user restart keychron-rgb-auto.service
+```
 
 ---
 
@@ -48,6 +59,27 @@ O script instala as dependências, configura as regras `udev`, cria o atalho no 
 ```bash
 python3 app.py
 ```
+
+Só corre uma instância de cada vez: abrir a app com ela já aberta (por exemplo minimizada na bandeja) apenas mostra a janela existente.
+
+O menu da bandeja tem comandos para ligar/desligar as luzes de cada dispositivo e dois comandos **Teclado + Rato** que ligam ou desligam ambos de uma vez.
+
+---
+
+## Automação: como decide
+
+O serviço `keychron-rgb-auto.service` (`automation.py --daemon`) aplica, por esta ordem:
+
+1. **Ecrã bloqueado** (se "Desligar ao bloquear" estiver ativo): luzes apagadas. Ao desbloquear voltam ao que estava antes.
+2. **Override manual:** ligar/desligar as luzes, mudar o efeito, aplicar um perfil ou ajustar brilho/velocidade/cor na app cria um override que vale até à próxima transição dia/noite. Enquanto existir, o serviço só garante que as luzes estão ligadas ou desligadas e não impõe o perfil noturno. O override é por dispositivo: mexer no teclado não altera o que a automação faz ao rato, e vice-versa. No teclado fica também guardado o que escolheste (efeito, brilho, velocidade e cor), para o serviço repor essas luzes depois de um bloqueio de ecrã, de uma suspensão ou de o teclado voltar apagado de uma reconexão 2.4G.
+3. **Noite** (pôr do sol em Maia ou horário fixo): aplica o "Perfil noite" e grava-o na memória do teclado.
+4. **Dia:** apaga as luzes, se "Desligar de dia" estiver ativo.
+
+Notas de comportamento:
+
+- **Rato em 2.4G:** o rato repõe sozinho a iluminação quando acorda. O serviço só reenvia um comando quando este foi enviado com o rato parado (pode não ter chegado), ao primeiro movimento seguinte.
+- **Teclado em 2.4G:** com o teclado a dormir os comandos dão *timeout*; o serviço volta a tentar quando deteta uma tecla.
+- **Bateria:** no separador Automação definem-se o limite do aviso de bateria fraca e a poupança RGB (limite e brilho máximo). A bateria é lida pela app; o serviço usa essas leituras e ignora as que tenham mais de 6 horas.
 
 ---
 
@@ -79,12 +111,26 @@ e com o dongle **Keychron Link (`3434:d030`)** na versão **`d.3.0`** + módulo 
 
 ## Estrutura do Projeto
 
-- `app.py` — Janela principal (`PySide6`), separador do teclado, bandeja do sistema (*system tray*) e automação.
+- `app.py` — Janela principal (`PySide6`), separador do teclado, bandeja do sistema (*system tray*), automação e instância única.
 - `via_hid.py` — Protocolo VIA/QMK por HID para o **Keychron V6 Max**.
 - `glorious_hid.py` & `mouse_tab.py` — Protocolo HID e separador do **Glorious Model I 2 Wireless**.
 - `redmi_bt.py` & `headphones_tab.py` — Cliente RFCOMM, integração `pactl` e separador dos **REDMI Headphones Neo**.
 - `battery_log.py` & `battery_dialog.py` — Histórico de bateria persistente e gráfico de autonomia.
-- `automation.py` — Cálculo solar, monitorização GNOME D-Bus e notificações de bateria.
+- `battery_logic.py` — Regras de bateria partilhadas pela app e pelo serviço (avisos, poupança RGB, validade das leituras).
+- `task_queue.py` — Fila que executa comandos HID/Bluetooth fora da thread da interface, pela ordem pedida.
+- `shared_utils.py` — Bloqueio por dispositivo entre a app e o serviço, escrita atómica de JSON e deteção de dispositivos de entrada.
+- `automation.py` — Cálculo solar, serviço de automação, monitorização GNOME D-Bus e notificações de bateria.
+- `tests/` — Testes automáticos sem hardware.
+
+---
+
+## Testes
+
+Os testes usam dispositivos falsos e ficheiros temporários: não tocam no teclado, no rato, nos auscultadores nem nos ficheiros de estado reais.
+
+```bash
+python3 -m unittest
+```
 
 ---
 

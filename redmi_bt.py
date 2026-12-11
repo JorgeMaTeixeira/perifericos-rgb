@@ -87,7 +87,22 @@ def save_headphones_state(state: HeadphonesState) -> None:
         pass
 
 
-def find_connected_redmi_mac() -> str | None:
+def pick_headphones_mac(devices: list[tuple[str, str]], known_mac: str = "") -> str | None:
+    """Escolhe os auscultadores numa lista de (MAC, nome) de dispositivos Bluetooth ligados.
+
+    Prefere o MAC já conhecido; senão exige o nome exato, para não apanhar outro
+    dispositivo "Redmi" (por exemplo um telemóvel) que esteja ligado ao PC.
+    """
+    known = known_mac.strip().upper()
+    if known and any(mac == known for mac, _ in devices):
+        return known
+    for mac, name in devices:
+        if name.strip().lower() == TARGET_NAME.lower():
+            return mac
+    return None
+
+
+def find_connected_redmi_mac(known_mac: str = "") -> str | None:
     """Procura o endereço MAC dos REDMI Headphones Neo ligados via bluetoothctl."""
     try:
         out = subprocess.check_output(
@@ -96,14 +111,15 @@ def find_connected_redmi_mac() -> str | None:
             timeout=3.0,
             stderr=subprocess.DEVNULL,
         )
-        for line in out.splitlines():
-            # Formato: Device AA:BB:CC:DD:EE:FF REDMI Headphones Neo
-            m = re.match(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$", line.strip())
-            if m and "redmi" in m.group(2).lower():
-                return m.group(1).upper()
     except (OSError, subprocess.SubprocessError):
-        pass
-    return None
+        return None
+    devices: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        # Formato: Device AA:BB:CC:DD:EE:FF REDMI Headphones Neo
+        m = re.match(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$", line.strip())
+        if m:
+            devices.append((m.group(1).upper(), m.group(2)))
+    return pick_headphones_mac(devices, known_mac)
 
 
 def read_bluez_battery(mac: str) -> int | None:
@@ -175,7 +191,7 @@ class RedmiHeadphonesDevice:
     ) -> list[bytes | None]:
         """Abre uma única ligação RFCOMM ao canal 6 e executa uma lista de comandos."""
         results: list[bytes | None] = [None] * len(commands)
-        mac = find_connected_redmi_mac()
+        mac = find_connected_redmi_mac(self.mac or "")
         if not mac:
             self.mac = None
             self.connected = False
@@ -347,21 +363,30 @@ def _bluez_card_name(mac: str) -> str:
     return f"bluez_card.{mac.replace(':', '_').upper()}"
 
 
-def get_audio_profiles(mac: str) -> tuple[str | None, list[tuple[str, str]]]:
-    """Devolve (perfil_ativo, [(id_perfil, nome_legivel), ...]) via pactl."""
-    if not mac:
-        return None, []
-    card = _bluez_card_name(mac)
+def parse_audio_profiles_json(raw: str, card: str) -> tuple[str | None, list[tuple[str, str]]] | None:
+    """Extrai (perfil_ativo, perfis) da saída de `pactl -f json list cards`; None se não for JSON."""
     try:
-        out = subprocess.check_output(
-            ["pactl", "list", "cards"],
-            text=True,
-            timeout=3.0,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None, []
+        cards = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(cards, list):
+        return None
+    for entry in cards:
+        if not isinstance(entry, dict) or entry.get("name") != card:
+            continue
+        raw_profiles = entry.get("profiles")
+        profiles = [
+            (pid, AUDIO_PROFILE_LABELS.get(pid, pid))
+            for pid in (raw_profiles if isinstance(raw_profiles, dict) else {})
+            if pid != "off"
+        ]
+        active = entry.get("active_profile")
+        return (active if isinstance(active, str) else None), profiles
+    return None, []
 
+
+def parse_audio_profiles_text(out: str, card: str) -> tuple[str | None, list[tuple[str, str]]]:
+    """Extrai (perfil_ativo, perfis) da saída em texto de `pactl list cards` (pactl antigo)."""
     blocks = out.split("Card #") if "Card #" in out else out.split("Placa #")
     target_block = ""
     for blk in blocks:
@@ -396,6 +421,34 @@ def get_audio_profiles(mac: str) -> tuple[str | None, list[tuple[str, str]]]:
                 label = AUDIO_PROFILE_LABELS.get(pid, pid)
                 profiles.append((pid, label))
     return active, profiles
+
+
+def _run_pactl(args: list[str]) -> str | None:
+    try:
+        return subprocess.check_output(
+            ["pactl", *args],
+            text=True,
+            timeout=3.0,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def get_audio_profiles(mac: str) -> tuple[str | None, list[tuple[str, str]]]:
+    """Devolve (perfil_ativo, [(id_perfil, nome_legivel), ...]) via pactl."""
+    if not mac:
+        return None, []
+    card = _bluez_card_name(mac)
+    # JSON não depende do idioma do sistema; o texto fica como recurso para versões antigas do pactl.
+    raw = _run_pactl(["-f", "json", "list", "cards"])
+    if raw is not None:
+        parsed = parse_audio_profiles_json(raw, card)
+        if parsed is not None:
+            return parsed
+    out = _run_pactl(["list", "cards"])
+    return parse_audio_profiles_text(out, card) if out is not None else (None, [])
 
 
 def set_audio_profile(mac: str, profile_id: str) -> bool:

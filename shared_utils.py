@@ -13,39 +13,52 @@ from typing import Iterator
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-_LOCAL_LOCK = threading.RLock()
-_LOCK_DEPTH = 0
-_LOCK_FD: int | None = None
+class _DeviceLock:
+    """Estado do bloqueio de um dispositivo: RLock entre threads + flock entre processos."""
+
+    def __init__(self) -> None:
+        self.local = threading.RLock()
+        self.depth = 0
+        self.fd: int | None = None
 
 
-def _lock_file_path() -> str:
+_LOCKS: dict[str, _DeviceLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_file_path(device: str) -> str:
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
     if runtime_dir and os.path.isdir(runtime_dir):
-        return os.path.join(runtime_dir, "perifericos-rgb-hid.lock")
-    return f"/tmp/perifericos-rgb-hid-{os.getuid()}.lock"
+        return os.path.join(runtime_dir, f"perifericos-rgb-hid-{device}.lock")
+    return f"/tmp/perifericos-rgb-hid-{device}-{os.getuid()}.lock"
 
 
 @contextmanager
-def hid_lock() -> Iterator[None]:
-    """Serializa acessos a /dev/hidraw* entre threads do mesmo processo e entre processos."""
-    global _LOCK_DEPTH, _LOCK_FD
-    with _LOCAL_LOCK:
-        if _LOCK_DEPTH == 0:
-            fd = os.open(_lock_file_path(), os.O_CREAT | os.O_RDWR, 0o600)
+def hid_lock(device: str) -> Iterator[None]:
+    """Serializa acessos ao /dev/hidraw* de um dispositivo entre threads e entre processos.
+
+    Cada dispositivo ("keyboard", "mouse") tem o seu bloqueio, para que um timeout
+    do teclado a dormir não atrase as leituras do rato (e vice-versa).
+    """
+    with _LOCKS_GUARD:
+        lock = _LOCKS.setdefault(device, _DeviceLock())
+    with lock.local:
+        if lock.depth == 0:
+            fd = os.open(_lock_file_path(device), os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
             except Exception:
                 os.close(fd)
                 raise
-            _LOCK_FD = fd
-        _LOCK_DEPTH += 1
+            lock.fd = fd
+        lock.depth += 1
         try:
             yield
         finally:
-            _LOCK_DEPTH -= 1
-            if _LOCK_DEPTH == 0 and _LOCK_FD is not None:
-                fd_to_close = _LOCK_FD
-                _LOCK_FD = None
+            lock.depth -= 1
+            if lock.depth == 0 and lock.fd is not None:
+                fd_to_close = lock.fd
+                lock.fd = None
                 try:
                     fcntl.flock(fd_to_close, fcntl.LOCK_UN)
                 finally:

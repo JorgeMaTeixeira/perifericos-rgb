@@ -5,14 +5,17 @@ from __future__ import annotations
 
 from collections import deque
 import colorsys
+import fcntl
 import json
 import os
 import select
+import socket
 import sys
 import threading
 import time
+from typing import Callable
 
-from PySide6.QtCore import QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QRect, QSocketNotifier, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -23,7 +26,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMenu,
     QProgressBar,
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSystemTrayIcon,
     QTabWidget,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -40,17 +43,19 @@ from automation import (
     get_sun_times,
     is_service_active,
     load_config as load_auto_config,
-    notify_full_battery,
-    notify_low_battery,
+    low_battery_alert_settings,
+    notify_battery_event,
     save_config as save_auto_config,
     set_manual_override,
     set_service_enabled,
 )
 from battery_dialog import BatteryHistoryDialog
 from battery_log import format_battery_summary, record_battery
+from battery_logic import BatteryAlerts, saver_should_be_active
 from headphones_tab import HeadphonesTab
 from mouse_tab import MouseTab
 from shared_utils import atomic_write_json, find_input_events
+from task_queue import TaskQueue
 from via_hid import (
     DONGLE_PRODUCT_ID as KB_DONGLE_PID,
     EFFECTS,
@@ -242,13 +247,16 @@ QCheckBox::indicator:checked {
     background-color: #3b76f6;
     border-color: #4f8cff;
 }
-QLineEdit {
+QTimeEdit {
     background-color: #252933;
     border: 1px solid #343a47;
     border-radius: 6px;
     padding: 5px 8px;
     color: #f0f3f8;
     max-width: 68px;
+}
+QTimeEdit:focus {
+    border-color: #4f8cff;
 }
 QTabWidget::pane {
     border: none;
@@ -291,8 +299,108 @@ def qcolor_to_qmk_hs(color: QColor) -> tuple[int, int]:
     return round(h * 255), round(s * 255)
 
 
+def hhmm_to_qtime(value: object, fallback: str) -> QTime:
+    """Converte "HH:MM" da configuração em QTime; um valor inválido cai para `fallback`."""
+    text = str(value).strip()
+    for fmt in ("HH:mm", "H:mm"):
+        parsed = QTime.fromString(text, fmt)
+        if parsed.isValid():
+            return parsed
+    return QTime.fromString(fallback, "HH:mm")
+
+
+def _runtime_path(name: str) -> str:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir and os.path.isdir(runtime_dir):
+        return os.path.join(runtime_dir, name)
+    return f"/tmp/{os.getuid()}-{name}"
+
+
+class SingleInstance:
+    """Garante uma só app aberta; uma segunda instância pede à primeira para mostrar a janela.
+
+    Duas apps ao mesmo tempo criariam dois ícones na bandeja a disputar os mesmos dispositivos.
+    """
+
+    def __init__(self) -> None:
+        self.lock_path = _runtime_path("perifericos-rgb-app.lock")
+        self.sock_path = _runtime_path("perifericos-rgb-app.sock")
+        self._lock_fd: int | None = None
+        self._server: socket.socket | None = None
+        self._notifier: QSocketNotifier | None = None
+
+    def acquire(self) -> bool:
+        """Devolve False se já existir outra instância a correr."""
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self._lock_fd = fd
+        return True
+
+    def ask_running_instance_to_show(self) -> bool:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1.0)
+                client.connect(self.sock_path)
+                client.sendall(b"show")
+            return True
+        except OSError:
+            return False
+
+    def listen(self, on_show: Callable[[], None]) -> None:
+        """Fica à escuta de pedidos de outras instâncias (requer o QApplication já criado)."""
+        try:
+            os.unlink(self.sock_path)
+        except OSError:
+            pass
+        try:
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(self.sock_path)
+            server.listen(4)
+            server.setblocking(False)
+        except OSError:
+            return
+        self._server = server
+        self._notifier = QSocketNotifier(server.fileno(), QSocketNotifier.Type.Read)
+        self._notifier.activated.connect(lambda *_args: self._accept(on_show))
+
+    def close(self) -> None:
+        """Deixa de escutar, apaga o socket e liberta o bloqueio."""
+        if self._notifier is not None:
+            self._notifier.setEnabled(False)
+            self._notifier = None
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    def _accept(self, on_show: Callable[[], None]) -> None:
+        if self._server is None:
+            return
+        try:
+            conn, _addr = self._server.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(0.5)
+            try:
+                message = conn.recv(16)
+            except OSError:
+                message = b""
+        if message == b"show":
+            on_show()
+
+
 class KeychronRGBWindow(QMainWindow):
-    _kbSyncCompleted = Signal(object)
     _kbActivityDetected = Signal()
 
     def __init__(self) -> None:
@@ -300,7 +408,12 @@ class KeychronRGBWindow(QMainWindow):
         self.device = KeychronRGBDevice()
         self._syncing = False
         self._kb_sync_busy = False
+        self._kb_bat_busy = False
         self._kb_needs_sync = True
+        # Comandos do teclado correm em série fora da thread da interface.
+        self._kb_queue = TaskQueue(self)
+        self._kb_latest: dict[str, tuple] = {}
+        self._kb_latest_lock = threading.Lock()
         self._last_kb_activity_ts = 0.0
         self._last_kb_bat_ts = 0.0
         self._stop_monitors = threading.Event()
@@ -308,8 +421,7 @@ class KeychronRGBWindow(QMainWindow):
         self._kb_battery_pct: int | None = self._load_kb_battery()
         self._kb_bat_window: deque[int] = deque(maxlen=5)
         self._kb_last_conn_mode: str = ""
-        self._kb_low_bat_alerted = False
-        self._kb_full_bat_alerted = False
+        self._kb_alerts = BatteryAlerts()
         self._kb_saver_active = False
         self._kb_pre_saver_brightness: int | None = None
         self._last_tray_icon_key: tuple | None = None
@@ -333,7 +445,6 @@ class KeychronRGBWindow(QMainWindow):
         self._color_timer.setInterval(25)
         self._color_timer.timeout.connect(self._flush_color)
 
-        self._kbSyncCompleted.connect(self._on_kb_sync_completed)
         self._kbActivityDetected.connect(self._on_kb_activity_detected)
 
         self._kb_bat_timer = QTimer(self)
@@ -364,6 +475,23 @@ class KeychronRGBWindow(QMainWindow):
         spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         spin.setKeyboardTracking(False)
         return spin
+
+    @staticmethod
+    def _make_time_edit(hhmm: str) -> QTimeEdit:
+        edit = QTimeEdit()
+        edit.setDisplayFormat("HH:mm")
+        edit.setButtonSymbols(QTimeEdit.ButtonSymbols.NoButtons)
+        edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        edit.setKeyboardTracking(False)
+        edit.setTime(hhmm_to_qtime(hhmm, hhmm))
+        return edit
+
+    @staticmethod
+    def _cfg_int(cfg: dict, key: str, default: int) -> int:
+        try:
+            return int(cfg.get(key, default))
+        except (TypeError, ValueError):
+            return default
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -510,12 +638,10 @@ class KeychronRGBWindow(QMainWindow):
         self.auto_mode_combo.addItem("Horário fixo", "fixed")
         self.auto_mode_combo.currentIndexChanged.connect(self._on_auto_settings_changed)
 
-        self.auto_start_edit = QLineEdit("18:00")
-        self.auto_start_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.auto_start_edit = self._make_time_edit("18:00")
         self.auto_start_edit.editingFinished.connect(self._on_auto_settings_changed)
         self.auto_dash_lbl = QLabel("–")
-        self.auto_end_edit = QLineEdit("07:30")
-        self.auto_end_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.auto_end_edit = self._make_time_edit("07:30")
         self.auto_end_edit.editingFinished.connect(self._on_auto_settings_changed)
 
         auto_row1.addWidget(mode_lbl)
@@ -555,19 +681,45 @@ class KeychronRGBWindow(QMainWindow):
         self.auto_info_lbl.setObjectName("subtitle")
         auto_layout.addWidget(self.auto_info_lbl)
 
-        extra_checks_row = QHBoxLayout()
-        self.auto_battery_saver_chk = QCheckBox("Poupança RGB automática (≤20%)")
+        # Bateria: poupança RGB e aviso de bateria fraca (limites configuráveis)
+        saver_row = QHBoxLayout()
+        saver_row.setSpacing(8)
+        self.auto_battery_saver_chk = QCheckBox("Poupança RGB com bateria até")
         self.auto_battery_saver_chk.setToolTip(
-            "Reduz automaticamente o brilho RGB para 15% quando a bateria em 2.4G desce abaixo de 20%."
+            "Em 2.4G, reduz o brilho RGB do teclado e do rato quando a bateria desce até este valor."
         )
         self.auto_battery_saver_chk.stateChanged.connect(self._on_auto_settings_changed)
+        self.auto_saver_threshold_spin = self._make_value_spinbox(5, 50, "%")
+        self.auto_saver_threshold_spin.valueChanged.connect(self._on_auto_settings_changed)
+        saver_bri_lbl = QLabel("reduz o brilho para")
+        self.auto_saver_brightness_spin = self._make_value_spinbox(5, 100, "%")
+        self.auto_saver_brightness_spin.setToolTip("Brilho máximo enquanto a poupança estiver ativa.")
+        self.auto_saver_brightness_spin.valueChanged.connect(self._on_auto_settings_changed)
+        saver_row.addWidget(self.auto_battery_saver_chk)
+        saver_row.addWidget(self.auto_saver_threshold_spin)
+        saver_row.addWidget(saver_bri_lbl)
+        saver_row.addWidget(self.auto_saver_brightness_spin)
+        saver_row.addStretch()
+        auto_layout.addLayout(saver_row)
+
+        alert_row = QHBoxLayout()
+        alert_row.setSpacing(8)
+        self.auto_low_alert_chk = QCheckBox("Avisar de bateria fraca até")
+        self.auto_low_alert_chk.setToolTip(
+            "Mostra uma notificação quando a bateria do teclado, do rato ou dos auscultadores "
+            "desce até este valor."
+        )
+        self.auto_low_alert_chk.stateChanged.connect(self._on_auto_settings_changed)
+        self.auto_low_threshold_spin = self._make_value_spinbox(5, 50, "%")
+        self.auto_low_threshold_spin.valueChanged.connect(self._on_auto_settings_changed)
         self.autostart_chk = QCheckBox("Iniciar minimizada")
         self.autostart_chk.setChecked(self._is_autostart_enabled())
         self.autostart_chk.stateChanged.connect(self._on_autostart_toggled)
-        extra_checks_row.addWidget(self.auto_battery_saver_chk)
-        extra_checks_row.addStretch()
-        extra_checks_row.addWidget(self.autostart_chk)
-        auto_layout.addLayout(extra_checks_row)
+        alert_row.addWidget(self.auto_low_alert_chk)
+        alert_row.addWidget(self.auto_low_threshold_spin)
+        alert_row.addStretch()
+        alert_row.addWidget(self.autostart_chk)
+        auto_layout.addLayout(alert_row)
 
         # Card: Efeito & Brilho & Velocidade
         fx_card = QFrame()
@@ -830,6 +982,63 @@ class KeychronRGBWindow(QMainWindow):
         elif (time.monotonic() - self._last_kb_bat_ts) >= 300.0:
             self._refresh_kb_battery()
 
+    def _kb_run(
+        self,
+        work: Callable[[], object],
+        on_ok: Callable[[object], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        """Executa um comando do teclado na fila; os callbacks correm na thread da interface.
+
+        Sem `on_error`, uma falha é tratada por `_handle_hid_error`.
+        """
+
+        def _done(result: object, exc: Exception | None) -> None:
+            if exc is not None:
+                (on_error or self._handle_hid_error)(exc)
+            elif on_ok is not None:
+                on_ok(result)
+
+        self._kb_queue.submit(work, _done)
+
+    def _kb_send_latest(self, key: str, args: tuple, call: Callable[..., object]) -> None:
+        """Envia um parâmetro (brilho, velocidade, cor) ficando só com o valor mais recente.
+
+        Se já houver um envio do mesmo parâmetro em fila, apenas lhe atualiza o valor,
+        para não acumular comandos quando o teclado responde devagar.
+        """
+        with self._kb_latest_lock:
+            already_queued = key in self._kb_latest
+            self._kb_latest[key] = args
+        if already_queued:
+            return
+
+        def _work() -> None:
+            with self._kb_latest_lock:
+                latest = self._kb_latest.pop(key)
+            call(*latest)
+
+        self._kb_run(_work, on_ok=self._on_kb_value_sent)
+
+    def _on_kb_value_sent(self, _result: object = None) -> None:
+        self.feedback_lbl.setText("Alterado (não guardado na memória)")
+        # Um ajuste manual com as luzes acesas fica protegido da automação até à próxima transição.
+        if int(self.effect_combo.currentData() or 0) > 0:
+            self._set_kb_override("on")
+
+    def _set_kb_override(self, desired: str) -> None:
+        """Regista a escolha manual do teclado, com as luzes atuais, para o serviço as poder repor."""
+        state = None
+        if desired == "on":
+            state = {
+                "effect": int(self.effect_combo.currentData() or 0),
+                "brightness": self.brightness_slider.value(),
+                "speed": self.speed_slider.value(),
+                "hue": self.hue_slider.value(),
+                "saturation": self.sat_slider.value(),
+            }
+        set_manual_override(desired, device="keyboard", state=state)
+
     def connect_and_sync(self, keep_on_sleep: bool = False) -> None:
         if self._kb_sync_busy:
             return
@@ -838,7 +1047,7 @@ class KeychronRGBWindow(QMainWindow):
         self.reconnect_btn.setEnabled(False)
         self.refresh_btn.setEnabled(False)
 
-        def _worker() -> None:
+        def _work() -> dict:
             try:
                 if keep_on_sleep and self.device.is_connected:
                     state = self.device.get_state()
@@ -846,22 +1055,18 @@ class KeychronRGBWindow(QMainWindow):
                 else:
                     path = self.device.connect()
                     state = self.device.get_state()
-                self._kbSyncCompleted.emit({"ok": True, "path": path, "state": state})
+                return {"ok": True, "path": path, "state": state}
             except TimeoutError as exc:
-                self._kbSyncCompleted.emit(
-                    {
-                        "ok": False,
-                        "sleeping": True,
-                        "keep_on_sleep": keep_on_sleep,
-                        "error": str(exc),
-                    }
-                )
+                return {
+                    "ok": False,
+                    "sleeping": True,
+                    "keep_on_sleep": keep_on_sleep,
+                    "error": str(exc),
+                }
             except Exception as exc:
-                self._kbSyncCompleted.emit(
-                    {"ok": False, "sleeping": False, "keep_on_sleep": False, "error": str(exc)}
-                )
+                return {"ok": False, "sleeping": False, "keep_on_sleep": False, "error": str(exc)}
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._kb_queue.submit(_work, lambda res, _exc: self._on_kb_sync_completed(res))
 
     def _on_kb_sync_completed(self, res: dict) -> None:
         self._kb_sync_busy = False
@@ -941,7 +1146,8 @@ class KeychronRGBWindow(QMainWindow):
     @staticmethod
     def _save_kb_battery(pct: int) -> None:
         try:
-            atomic_write_json(KB_STATE_PATH, {"battery_pct": pct})
+            # "ts" permite ao serviço ignorar leituras antigas.
+            atomic_write_json(KB_STATE_PATH, {"battery_pct": pct, "ts": round(time.time(), 1)})
         except OSError:
             pass
 
@@ -975,16 +1181,15 @@ class KeychronRGBWindow(QMainWindow):
 
     def _check_kb_battery_saver(self) -> None:
         cfg = load_auto_config()
-        enabled = bool(cfg.get("battery_saver_enabled", False))
         threshold = int(cfg.get("battery_saver_threshold", 20))
         saver_bri_pct = int(cfg.get("battery_saver_brightness_pct", 15))
-        pct = self._kb_battery_pct
-        should_save = (
-            enabled
+        should_save = saver_should_be_active(
+            bool(cfg.get("battery_saver_enabled", False))
             and self.device.is_connected
-            and self.device.connection_mode != "USB-C"
-            and pct is not None
-            and (pct <= threshold or (self._kb_saver_active and pct < threshold + 5))
+            and self.device.connection_mode != "USB-C",
+            self._kb_battery_pct,
+            threshold,
+            self._kb_saver_active,
         )
         if should_save and not self._kb_saver_active:
             self._kb_saver_active = True
@@ -992,20 +1197,18 @@ class KeychronRGBWindow(QMainWindow):
             self._kb_pre_saver_brightness = cur_bri
             target_raw = min(cur_bri, round(saver_bri_pct * 255 / 100))
             if target_raw < cur_bri:
-                try:
-                    self.device.set_brightness(target_raw)
-                except Exception:
-                    pass
+                self._kb_run(
+                    lambda: self.device.set_brightness(target_raw), on_error=lambda _exc: None
+                )
             self._refresh_kb_charging_label()
         elif not should_save and self._kb_saver_active:
             self._kb_saver_active = False
             restore_raw = self._kb_pre_saver_brightness
             self._kb_pre_saver_brightness = None
             if restore_raw is not None and self.device.is_connected:
-                try:
-                    self.device.set_brightness(restore_raw)
-                except Exception:
-                    pass
+                self._kb_run(
+                    lambda: self.device.set_brightness(restore_raw), on_error=lambda _exc: None
+                )
             self._refresh_kb_charging_label()
 
     def _render_kb_battery(self, pct: int) -> None:
@@ -1019,15 +1222,25 @@ class KeychronRGBWindow(QMainWindow):
         self._update_kb_battery_note()
 
     def _refresh_kb_battery(self) -> None:
-        if not self.device.is_connected:
+        if not self.device.is_connected or self._kb_bat_busy:
             return
-        raw_pct = self.device.get_battery()
-        if raw_pct is None:
-            # Mantém a última percentagem conhecida se o teclado estiver em repouso
-            return
-        is_charging = self.device.connection_mode == "USB-C"
-        if self.device.connection_mode != self._kb_last_conn_mode:
-            self._kb_last_conn_mode = self.device.connection_mode
+        self._kb_bat_busy = True
+
+        def _work() -> tuple[int | None, str]:
+            return self.device.get_battery(), self.device.connection_mode
+
+        def _done(res: object, exc: Exception | None) -> None:
+            self._kb_bat_busy = False
+            # Sem resposta (teclado em repouso): mantém a última percentagem conhecida.
+            if exc is None and res is not None and res[0] is not None:
+                self._on_kb_battery_read(res[0], res[1])
+
+        self._kb_queue.submit(_work, _done)
+
+    def _on_kb_battery_read(self, raw_pct: int, conn_mode: str) -> None:
+        is_charging = conn_mode == "USB-C"
+        if conn_mode != self._kb_last_conn_mode:
+            self._kb_last_conn_mode = conn_mode
             self._kb_bat_window.clear()
 
         self._kb_bat_window.append(raw_pct)
@@ -1049,20 +1262,8 @@ class KeychronRGBWindow(QMainWindow):
         self._render_kb_battery(pct)
         self._check_kb_battery_saver()
         self._update_tray_tooltip()
-        if is_charging:
-            self._kb_low_bat_alerted = False
-            if pct == 100 and not self._kb_full_bat_alerted:
-                self._kb_full_bat_alerted = True
-                notify_full_battery("Keychron V6 Max")
-            elif pct < 98:
-                self._kb_full_bat_alerted = False
-        else:
-            self._kb_full_bat_alerted = False
-            if pct >= 25:
-                self._kb_low_bat_alerted = False
-            elif pct <= 20 and not self._kb_low_bat_alerted:
-                self._kb_low_bat_alerted = True
-                notify_low_battery("Keychron V6 Max", pct)
+        event = self._kb_alerts.update(pct, is_charging, *low_battery_alert_settings())
+        notify_battery_event(event, "Keychron V6 Max", pct)
 
     def _handle_hid_error(self, exc: Exception) -> None:
         self._kb_needs_sync = True
@@ -1084,12 +1285,12 @@ class KeychronRGBWindow(QMainWindow):
             self._last_active_effect = eff_id
         self._update_power_button(eff_id > 0 and self.brightness_slider.value() > 0)
         self._update_effect_dependent_state(eff_id)
-        try:
-            self.device.set_effect(eff_id)
-            set_manual_override("on" if eff_id > 0 else "off")
+
+        def _ok(_result: object) -> None:
+            self._set_kb_override("on" if eff_id > 0 else "off")
             self.feedback_lbl.setText("Alterado (não guardado na memória)")
-        except Exception as exc:
-            self._handle_hid_error(exc)
+
+        self._kb_run(lambda: self.device.set_effect(eff_id), on_ok=_ok)
 
     def _update_power_button(self, is_on: bool) -> None:
         self.power_btn.blockSignals(True)
@@ -1102,29 +1303,28 @@ class KeychronRGBWindow(QMainWindow):
             return
         self._update_power_button(checked)
         target_effect = self._last_active_effect if checked else 0
-        if checked and self.brightness_slider.value() == 0:
-            self._syncing = True
-            self.brightness_slider.setValue(153)
-            self.brightness_val.setValue(60)
-            self._syncing = False
-            try:
-                self.device.set_brightness(153)
-            except Exception as exc:
-                self._handle_hid_error(exc)
-                return
+        raise_brightness = checked and self.brightness_slider.value() == 0
 
         self._syncing = True
+        if raise_brightness:
+            self.brightness_slider.setValue(153)
+            self.brightness_val.setValue(60)
         idx = self.effect_combo.findData(target_effect)
         if idx >= 0:
             self.effect_combo.setCurrentIndex(idx)
         self._update_effect_dependent_state(target_effect)
         self._syncing = False
-        try:
+
+        def _work() -> None:
+            if raise_brightness:
+                self.device.set_brightness(153)
             self.device.set_effect(target_effect)
-            set_manual_override("on" if checked else "off")
+
+        def _ok(_result: object) -> None:
+            self._set_kb_override("on" if checked else "off")
             self.feedback_lbl.setText("Luzes ligadas" if checked else "Luzes desligadas")
-        except Exception as exc:
-            self._handle_hid_error(exc)
+
+        self._kb_run(_work, on_ok=_ok)
 
     def _load_profiles(self) -> dict[str, dict[str, int]]:
         if not os.path.exists(PROFILES_PATH):
@@ -1175,8 +1375,8 @@ class KeychronRGBWindow(QMainWindow):
             mode_idx = self.auto_mode_combo.findData(cfg.get("mode", "sunset"))
             if mode_idx >= 0:
                 self.auto_mode_combo.setCurrentIndex(mode_idx)
-            self.auto_start_edit.setText(str(cfg.get("start_time", "18:00")))
-            self.auto_end_edit.setText(str(cfg.get("end_time", "07:30")))
+            self.auto_start_edit.setTime(hhmm_to_qtime(cfg.get("start_time"), "18:00"))
+            self.auto_end_edit.setTime(hhmm_to_qtime(cfg.get("end_time"), "07:30"))
 
             self.auto_profile_combo.clear()
             for name in self._profiles:
@@ -1190,6 +1390,12 @@ class KeychronRGBWindow(QMainWindow):
             self.auto_keyboard_chk.setChecked(bool(cfg.get("control_keyboard", True)))
             self.auto_mouse_chk.setChecked(bool(cfg.get("control_mouse", True)))
             self.auto_battery_saver_chk.setChecked(bool(cfg.get("battery_saver_enabled", False)))
+            self.auto_saver_threshold_spin.setValue(self._cfg_int(cfg, "battery_saver_threshold", 20))
+            self.auto_saver_brightness_spin.setValue(
+                self._cfg_int(cfg, "battery_saver_brightness_pct", 15)
+            )
+            self.auto_low_alert_chk.setChecked(bool(cfg.get("low_battery_alert", True)))
+            self.auto_low_threshold_spin.setValue(self._cfg_int(cfg, "low_battery_threshold", 20))
             self._update_auto_mode_fields()
         finally:
             self._syncing = False
@@ -1233,17 +1439,34 @@ class KeychronRGBWindow(QMainWindow):
             **prev_cfg,
             "enabled": self.auto_toggle_btn.isChecked(),
             "mode": self.auto_mode_combo.currentData(),
-            "start_time": self.auto_start_edit.text().strip() or "18:00",
-            "end_time": self.auto_end_edit.text().strip() or "07:30",
+            "start_time": self.auto_start_edit.time().toString("HH:mm"),
+            "end_time": self.auto_end_edit.time().toString("HH:mm"),
             "night_profile": self.auto_profile_combo.currentText(),
             "turn_off_during_day": self.auto_day_off_chk.isChecked(),
             "turn_off_on_lock": self.auto_lock_off_chk.isChecked(),
             "control_keyboard": self.auto_keyboard_chk.isChecked(),
             "control_mouse": self.auto_mouse_chk.isChecked(),
             "battery_saver_enabled": saver_enabled,
+            "battery_saver_threshold": self.auto_saver_threshold_spin.value(),
+            "battery_saver_brightness_pct": self.auto_saver_brightness_spin.value(),
+            "low_battery_alert": self.auto_low_alert_chk.isChecked(),
+            "low_battery_threshold": self.auto_low_threshold_spin.value(),
         }
         save_auto_config(cfg)
-        set_manual_override(None)
+        # Só o que muda a iluminação invalida o override manual (os limites de bateria não).
+        lighting_keys = (
+            "enabled",
+            "mode",
+            "start_time",
+            "end_time",
+            "night_profile",
+            "turn_off_during_day",
+            "turn_off_on_lock",
+            "control_keyboard",
+            "control_mouse",
+        )
+        if any(cfg.get(key) != prev_cfg.get(key) for key in lighting_keys):
+            set_manual_override(None)
         self._check_kb_battery_saver()
         self.mouse_tab.check_battery_saver(
             saver_enabled,
@@ -1257,47 +1480,60 @@ class KeychronRGBWindow(QMainWindow):
         prof = self._profiles.get(name)
         if not prof:
             return
+        if not self.device.is_connected:
+            self._finish_profile_apply(name, prof, kb_applied=False)
+            return
 
+        eff = int(prof.get("effect", 1))
+        bri = int(prof.get("brightness", 153))
+        spd = int(prof.get("speed", 127))
+        hue = int(prof.get("hue", 0))
+        sat = int(prof.get("saturation", 255))
+
+        def _ok(_result: object) -> None:
+            self._syncing = True
+            idx = self.effect_combo.findData(eff)
+            if idx >= 0:
+                self.effect_combo.setCurrentIndex(idx)
+            self.brightness_slider.setValue(bri)
+            self.brightness_val.setValue(round(bri * 100 / 255))
+            self.speed_slider.setValue(spd)
+            self.speed_val.setValue(round(spd * 100 / 255))
+            self.hue_slider.setValue(hue)
+            self.hue_val.setValue(hue)
+            self.sat_slider.setValue(sat)
+            self.sat_val.setValue(sat)
+            if eff > 0:
+                self._last_active_effect = eff
+            self._update_power_button(eff > 0 and bri > 0)
+            self._update_swatch()
+            self._update_effect_dependent_state(eff)
+            self._syncing = False
+            self._finish_profile_apply(name, prof, kb_applied=True)
+
+        def _error(exc: Exception) -> None:
+            self._handle_hid_error(exc)
+            self._finish_profile_apply(name, prof, kb_applied=False)
+
+        self._kb_run(
+            lambda: self.device.apply_and_save_rgb(eff, bri, spd, hue, sat),
+            on_ok=_ok,
+            on_error=_error,
+        )
+
+    def _finish_profile_apply(self, name: str, prof: dict, kb_applied: bool) -> None:
         applied_parts: list[str] = []
-        if self.device.is_connected:
-            eff = int(prof.get("effect", 1))
-            bri = int(prof.get("brightness", 153))
-            spd = int(prof.get("speed", 127))
-            hue = int(prof.get("hue", 0))
-            sat = int(prof.get("saturation", 255))
-
-            try:
-                self._apply_and_save_rgb(eff, bri, spd, hue, sat)
-            except Exception as exc:
-                self._handle_hid_error(exc)
-            else:
-                self._syncing = True
-                idx = self.effect_combo.findData(eff)
-                if idx >= 0:
-                    self.effect_combo.setCurrentIndex(idx)
-                self.brightness_slider.setValue(bri)
-                self.brightness_val.setValue(round(bri * 100 / 255))
-                self.speed_slider.setValue(spd)
-                self.speed_val.setValue(round(spd * 100 / 255))
-                self.hue_slider.setValue(hue)
-                self.hue_val.setValue(hue)
-                self.sat_slider.setValue(sat)
-                self.sat_val.setValue(sat)
-                if eff > 0:
-                    self._last_active_effect = eff
-                self._update_power_button(eff > 0 and bri > 0)
-                self._update_swatch()
-                self._update_effect_dependent_state(eff)
-                self._syncing = False
-                applied_parts.append("Teclado")
-
+        if kb_applied:
+            applied_parts.append("Teclado")
+            self._set_kb_override("on" if int(prof.get("effect", 1)) > 0 else "off")
         mprof = prof.get("mouse")
         if isinstance(mprof, dict):
             if self.mouse_tab.apply_profile(mprof):
                 applied_parts.append("Rato")
+                mouse_on = self.mouse_tab.state.effect > 0
+                set_manual_override("on" if mouse_on else "off", device="mouse")
 
         if applied_parts:
-            set_manual_override("on")
             self.feedback_lbl.setText(
                 f"Perfil '{name}' aplicado ({' + '.join(applied_parts)}) ✓"
             )
@@ -1349,11 +1585,9 @@ class KeychronRGBWindow(QMainWindow):
             self._flush_brightness()
 
     def _flush_brightness(self) -> None:
-        try:
-            self.device.set_brightness(self.brightness_slider.value())
-            self.feedback_lbl.setText("Alterado (não guardado na memória)")
-        except Exception as exc:
-            self._handle_hid_error(exc)
+        self._kb_send_latest(
+            "brightness", (self.brightness_slider.value(),), self.device.set_brightness
+        )
 
     def _on_speed_changed(self, value: int) -> None:
         if not self._syncing:
@@ -1374,11 +1608,7 @@ class KeychronRGBWindow(QMainWindow):
             self._flush_speed()
 
     def _flush_speed(self) -> None:
-        try:
-            self.device.set_speed(self.speed_slider.value())
-            self.feedback_lbl.setText("Alterado (não guardado na memória)")
-        except Exception as exc:
-            self._handle_hid_error(exc)
+        self._kb_send_latest("speed", (self.speed_slider.value(),), self.device.set_speed)
 
     def _on_color_slider_changed(self) -> None:
         if not self._syncing:
@@ -1406,11 +1636,9 @@ class KeychronRGBWindow(QMainWindow):
             self._flush_color()
 
     def _flush_color(self) -> None:
-        try:
-            self.device.set_color(self.hue_slider.value(), self.sat_slider.value())
-            self.feedback_lbl.setText("Alterado (não guardado na memória)")
-        except Exception as exc:
-            self._handle_hid_error(exc)
+        self._kb_send_latest(
+            "color", (self.hue_slider.value(), self.sat_slider.value()), self.device.set_color
+        )
 
     def _apply_preset(self, hue: int, sat: int) -> None:
         if not self.device.is_connected:
@@ -1431,21 +1659,18 @@ class KeychronRGBWindow(QMainWindow):
             h, s = qcolor_to_qmk_hs(chosen)
             self._apply_preset(h, s)
 
-    def _apply_and_save_rgb(self, eff: int, bri: int, spd: int, hue: int, sat: int) -> None:
-        self.device.apply_and_save_rgb(eff, bri, spd, hue, sat)
-
     def _save_eeprom(self) -> None:
-        try:
-            self._apply_and_save_rgb(
-                int(self.effect_combo.currentData()),
-                self.brightness_slider.value(),
-                self.speed_slider.value(),
-                self.hue_slider.value(),
-                self.sat_slider.value(),
-            )
-            self.feedback_lbl.setText("Guardado na memória do teclado ✓")
-        except Exception as exc:
-            self._handle_hid_error(exc)
+        args = (
+            int(self.effect_combo.currentData()),
+            self.brightness_slider.value(),
+            self.speed_slider.value(),
+            self.hue_slider.value(),
+            self.sat_slider.value(),
+        )
+        self._kb_run(
+            lambda: self.device.apply_and_save_rgb(*args),
+            on_ok=lambda _result: self.feedback_lbl.setText("Guardado na memória do teclado ✓"),
+        )
 
     def _setup_tray(self) -> None:
         self._force_quit = False
@@ -1470,6 +1695,11 @@ class KeychronRGBWindow(QMainWindow):
         mouse_toggle_act = menu.addAction("Rato: Ligar / Desligar Luzes")
         mouse_toggle_act.triggered.connect(lambda: self.mouse_tab.power_btn.click())
 
+        all_on_act = menu.addAction("Teclado + Rato: Ligar Luzes")
+        all_on_act.triggered.connect(lambda: self._set_all_lights(True))
+        all_off_act = menu.addAction("Teclado + Rato: Desligar Luzes")
+        all_off_act.triggered.connect(lambda: self._set_all_lights(False))
+
         self._tray_profiles_menu = menu.addMenu("Perfis (Teclado + Rato)")
         self._rebuild_tray_profiles()
 
@@ -1493,6 +1723,13 @@ class KeychronRGBWindow(QMainWindow):
         self._tray_timer.timeout.connect(self._update_tray_tooltip)
         self._tray_timer.start()
         self._update_tray_tooltip()
+
+    def _set_all_lights(self, on: bool) -> None:
+        """Liga ou desliga as luzes do teclado e do rato de uma vez (os que estiverem ligados ao PC)."""
+        for btn in (self.power_btn, self.mouse_tab.power_btn):
+            # click() passa pelo mesmo caminho do botão "Luzes" e ignora um dispositivo ausente.
+            if btn.isEnabled() and btn.isChecked() != on:
+                btn.click()
 
     def _rebuild_tray_profiles(self) -> None:
         if not hasattr(self, "_tray_profiles_menu"):
@@ -1629,7 +1866,7 @@ class KeychronRGBWindow(QMainWindow):
                     "[Desktop Entry]\n"
                     "Type=Application\n"
                     "Name=Periféricos RGB\n"
-                    f"Exec=python3 {app_dir}/app.py --minimized\n"
+                    f'Exec=python3 "{app_dir}/app.py" --minimized\n'
                     f"Icon={app_dir}/icon.svg\n"
                     "X-GNOME-Autostart-enabled=true\n"
                 )
@@ -1660,22 +1897,35 @@ class KeychronRGBWindow(QMainWindow):
         if self._tray:
             self._tray.hide()
         self._stop_monitors.set()
-        self.device.close()
+        # O fecho vai pela fila, para não tirar o dispositivo a um comando que esteja a meio.
+        self._kb_queue.submit(self.device.close)
+        self._kb_queue.stop(wait=2.0)
         self.mouse_tab.close_device()
         self.headphones_tab.close_device()
         super().closeEvent(event)
 
 
 def main() -> int:
+    instance = SingleInstance()
+    if not instance.acquire():
+        # Já há uma app aberta: mostra a janela dela em vez de criar uma segunda.
+        if "--minimized" not in sys.argv:
+            instance.ask_running_instance_to_show()
+        print("Periféricos RGB já está aberta.")
+        return 0
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_STYLESHEET)
     icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.svg")
     app.setWindowIcon(QIcon(icon_path))
     win = KeychronRGBWindow()
+    instance.listen(win._show_window)
     if "--minimized" not in sys.argv or win._tray is None:
         win.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        instance.close()
 
 
 if __name__ == "__main__":

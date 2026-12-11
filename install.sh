@@ -12,6 +12,15 @@ if ! python3 -c "import PySide6" >/dev/null 2>&1; then
     fi
 fi
 
+echo "==> A verificar PyGObject (D-Bus: bloqueio de ecrã e suspensão)..."
+if ! python3 -c "import gi" >/dev/null 2>&1; then
+    if command -v apt >/dev/null 2>&1; then
+        sudo apt install -y python3-gi || echo "AVISO: instala o PyGObject (python3-gi) manualmente."
+    else
+        echo "AVISO: instala o PyGObject (python3-gi / python-gobject) com o gestor de pacotes da tua distribuição."
+    fi
+fi
+
 echo "==> A instalar regras udev para Keychron (3434) e Glorious (093a)..."
 sudo tee /etc/udev/rules.d/99-perifericos-rgb.rules >/dev/null <<'EOF'
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3434", MODE="0660", TAG+="uaccess"

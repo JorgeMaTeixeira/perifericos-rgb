@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
@@ -21,9 +22,10 @@ from PySide6.QtWidgets import (
 )
 
 from automation import load_config as load_auto_config
-from automation import notify_full_battery, notify_low_battery, set_manual_override
+from automation import low_battery_alert_settings, notify_battery_event, set_manual_override
 from battery_dialog import BatteryHistoryDialog
 from battery_log import format_battery_summary, record_battery
+from battery_logic import BatteryAlerts, saver_should_be_active
 from glorious_hid import (
     DPI_MAX,
     DPI_MIN,
@@ -63,8 +65,7 @@ class MouseTab(QWidget):
         self.device = GloriousMouseDevice()
         self.state: MouseState = load_mouse_state()
         self._syncing = False
-        self._low_bat_alerted = False
-        self._full_bat_alerted = False
+        self._alerts = BatteryAlerts()
         self._saver_active = False
         self._pre_saver_brightness: int | None = None
         self._reconnect_ticks = 0
@@ -428,7 +429,8 @@ class MouseTab(QWidget):
             color = self.state.dpi_stages[i][1] if i < len(self.state.dpi_stages) else (255, 255, 255)
             stages.append((dpi, color))
 
-        self.state.dpi_stages = stages
+        # A interface edita 4 níveis; os restantes que o rato tenha guardados são mantidos.
+        self.state.dpi_stages = stages + list(self.state.dpi_stages[4:])
         self.state.polling_rate = int(self.polling_combo.currentData())
         self.state.lift_off = int(self.lod_combo.currentData())
         self.state.debounce = int(self.debounce_spin.value())
@@ -551,13 +553,11 @@ class MouseTab(QWidget):
     def check_battery_saver(
         self, enabled: bool, threshold: int = 20, saver_bri: int = 15
     ) -> None:
-        pct = self.state.battery_pct
-        should_save = (
-            enabled
-            and self.device.is_connected
-            and self.device.conn_type == "receiver"
-            and pct is not None
-            and (pct <= threshold or (self._saver_active and pct < threshold + 5))
+        should_save = saver_should_be_active(
+            enabled and self.device.is_connected and self.device.conn_type == "receiver",
+            self.state.battery_pct,
+            threshold,
+            self._saver_active,
         )
         if should_save and not self._saver_active:
             self._saver_active = True
@@ -624,6 +624,7 @@ class MouseTab(QWidget):
         pct = self.device.poll_battery_frame()
         if pct is not None:
             self.state.battery_pct = pct
+            self.state.battery_ts = round(time.time(), 1)
             self._persist_state()
             record_battery("mouse", pct, self.device.conn_type == "usb")
             self._render_battery(pct)
@@ -638,22 +639,10 @@ class MouseTab(QWidget):
             self.batteryUpdated.emit()
 
     def _check_low_battery_alert(self, pct: int) -> None:
-        if self.device.conn_type == "usb":
-            self._low_bat_alerted = False
-            if pct == 100 and not self._full_bat_alerted:
-                self._full_bat_alerted = True
-                notify_full_battery("Glorious Model I 2")
-            elif pct < 98:
-                self._full_bat_alerted = False
-            return
-
-        self._full_bat_alerted = False
-        if pct >= 25:
-            self._low_bat_alerted = False
-            return
-        if pct <= 20 and not self._low_bat_alerted:
-            self._low_bat_alerted = True
-            notify_low_battery("Glorious Model I 2", pct)
+        event = self._alerts.update(
+            pct, self.device.conn_type == "usb", *low_battery_alert_settings()
+        )
+        notify_battery_event(event, "Glorious Model I 2", pct)
 
     def _send_lighting(self) -> None:
         self._persist_state()
@@ -691,7 +680,7 @@ class MouseTab(QWidget):
         self._update_dependent_controls(target_eff)
         self._syncing = False
         self._send_lighting()
-        set_manual_override("on" if checked else "off")
+        set_manual_override("on" if checked else "off", device="mouse")
 
     def _on_effect_changed(self) -> None:
         if self._syncing:
@@ -703,6 +692,7 @@ class MouseTab(QWidget):
         self._update_power_button(eff_id > 0 and self.state.brightness > 0)
         self._update_dependent_controls(eff_id)
         self._send_lighting()
+        set_manual_override("on" if eff_id > 0 else "off", device="mouse")
 
     def _on_bri_slider(self, val: int) -> None:
         if self._syncing:

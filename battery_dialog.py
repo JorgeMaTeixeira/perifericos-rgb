@@ -142,8 +142,10 @@ class BatteryHistoryDialog(QDialog):
         current_pct: int | None = None,
         is_charging: bool = False,
         parent: QWidget | None = None,
+        idle_label: str = "Sem fios (2.4G)",
     ) -> None:
         super().__init__(parent)
+        self._idle_label = idle_label
         self._device_key = device_key
         self._current_pct = current_pct
         self._is_charging = is_charging
@@ -236,7 +238,7 @@ class BatteryHistoryDialog(QDialog):
             else:
                 pct_item.setForeground(QColor("#ff453a"))
 
-            state_item = QTableWidgetItem("⚡ A carregar" if charging else "Sem fios (2.4G)")
+            state_item = QTableWidgetItem("⚡ A carregar" if charging else self._idle_label)
             state_item.setForeground(QColor("#ffd60a" if charging else "#9aa3b2"))
 
             self._table.setItem(row_idx, 0, dt_item)

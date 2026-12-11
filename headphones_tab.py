@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from typing import Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -17,10 +18,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from automation import load_config as load_auto_config
-from automation import notify_low_battery
+from automation import low_battery_alert_settings, notify_battery_event
 from battery_dialog import BatteryHistoryDialog
 from battery_log import format_battery_summary, record_battery
+from battery_logic import BatteryAlerts
 from redmi_bt import (
     ANC_MODES,
     EQ_PRESETS,
@@ -34,13 +35,13 @@ from redmi_bt import (
     save_headphones_state,
     set_audio_profile,
 )
+from task_queue import TaskQueue
 
 
 class HeadphonesTab(QWidget):
     """Painel de bateria, perfis rápidos, ANC, EQ e áudio PipeWire dos REDMI Headphones Neo."""
 
     batteryUpdated = Signal()
-    _syncCompleted = Signal(object)
     _passivePollCompleted = Signal(object, object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -50,11 +51,15 @@ class HeadphonesTab(QWidget):
         self._syncing = False
         self._sync_busy = False
         self._poll_busy = False
-        self._low_bat_alerted = False
+        self._alerts = BatteryAlerts()
         self._anc_buttons: dict[int, QPushButton] = {}
+        self._active_audio: str | None = None  # perfil de áudio realmente ativo
 
-        self._syncCompleted.connect(self._on_sync_completed)
         self._passivePollCompleted.connect(self._on_passive_poll_completed)
+
+        # Fila única: as operações RFCOMM/pactl correm em série fora da thread da interface
+        # (o canal RFCOMM só aceita uma ligação de cada vez).
+        self._queue = TaskQueue(self)
 
         self._battery_timer = QTimer(self)
         self._battery_timer.setInterval(15000)
@@ -64,6 +69,10 @@ class HeadphonesTab(QWidget):
         self._load_ui_from_state()
         self.connect_and_sync()
         self._battery_timer.start()
+
+    def _submit(self, work: Callable[[], object], on_done: Callable[[object], None]) -> None:
+        """Agenda `work` na fila; `on_done(resultado)` corre na thread da interface (None se falhar)."""
+        self._queue.submit(work, lambda result, _exc: on_done(result))
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -237,15 +246,8 @@ class HeadphonesTab(QWidget):
         self.bat_summary_lbl.setText(format_battery_summary("redmi_neo", pct, False))
 
     def _check_low_battery_alert(self, pct: int) -> None:
-        cfg = load_auto_config()
-        if not cfg.get("low_battery_alert", True):
-            return
-        threshold = int(cfg.get("low_battery_threshold", 20))
-        if pct <= threshold and not self._low_bat_alerted:
-            self._low_bat_alerted = True
-            notify_low_battery("REDMI Headphones Neo", pct)
-        elif pct > threshold + 5:
-            self._low_bat_alerted = False
+        event = self._alerts.update(pct, False, *low_battery_alert_settings())
+        notify_battery_event(event, "REDMI Headphones Neo", pct)
 
     def _update_anc_buttons(self, active_mode: int) -> None:
         for mode_id, btn in self._anc_buttons.items():
@@ -280,6 +282,7 @@ class HeadphonesTab(QWidget):
 
     def _refresh_audio_profiles(self, mac: str | None) -> None:
         self._syncing = True
+        self._active_audio = None
         self.audio_combo.clear()
         if not mac:
             self.audio_combo.setEnabled(False)
@@ -297,6 +300,7 @@ class HeadphonesTab(QWidget):
             idx = self.audio_combo.findData(active)
             if idx >= 0:
                 self.audio_combo.setCurrentIndex(idx)
+        self._active_audio = self.audio_combo.currentData()
         self._syncing = False
 
     def _poll_battery_passive(self) -> None:
@@ -304,8 +308,10 @@ class HeadphonesTab(QWidget):
             return
         self._poll_busy = True
 
+        known_mac = self.state.mac
+
         def _worker() -> None:
-            mac = find_connected_redmi_mac()
+            mac = find_connected_redmi_mac(known_mac)
             pct = read_bluez_battery(mac) if mac else None
             self._passivePollCompleted.emit(mac, pct)
 
@@ -321,6 +327,7 @@ class HeadphonesTab(QWidget):
                 self._refresh_audio_profiles(None)
             return
 
+        was_connected = self.device.connected
         self.device.mac = mac
         self.device.connected = True
         if pct is not None and pct != self.state.battery_pct:
@@ -329,6 +336,9 @@ class HeadphonesTab(QWidget):
             record_battery("redmi_neo", pct, False)
             self._update_battery_ui(pct)
             self.batteryUpdated.emit()
+        if not was_connected:
+            # Voltaram a ligar: sincroniza para reativar os controlos e atualizar o estado.
+            self.connect_and_sync()
 
     def connect_and_sync(self) -> None:
         if self._sync_busy:
@@ -337,28 +347,28 @@ class HeadphonesTab(QWidget):
         self.refresh_btn.setEnabled(False)
         self.status_lbl.setText("A sincronizar auscultadores...")
 
-        def _worker() -> None:
-            mac = find_connected_redmi_mac()
+        known_mac = self.state.mac
+
+        def _work() -> dict:
+            mac = find_connected_redmi_mac(known_mac)
             if not mac:
-                self._syncCompleted.emit({"mac": None})
-                return
+                return {"mac": None}
             active_audio, audio_profiles = get_audio_profiles(mac)
             info = self.device.sync_all()
-            self._syncCompleted.emit(
-                {
-                    "mac": mac,
-                    "active_audio": active_audio,
-                    "audio_profiles": audio_profiles,
-                    "rfcomm_busy": self.device.rfcomm_busy,
-                    **info,
-                }
-            )
+            return {
+                "mac": mac,
+                "active_audio": active_audio,
+                "audio_profiles": audio_profiles,
+                "rfcomm_busy": self.device.rfcomm_busy,
+                **info,
+            }
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._submit(_work, self._on_sync_completed)
 
-    def _on_sync_completed(self, data: dict) -> None:
+    def _on_sync_completed(self, data: dict | None) -> None:
         self._sync_busy = False
         self.refresh_btn.setEnabled(True)
+        data = data or {"mac": None}
         mac = data.get("mac")
         if not mac:
             self.device.connected = False
@@ -370,6 +380,7 @@ class HeadphonesTab(QWidget):
 
         self.state.mac = mac
         self._syncing = True
+        self._active_audio = None
         self.audio_combo.clear()
         audio_profiles = data.get("audio_profiles") or []
         active_audio = data.get("active_audio")
@@ -381,6 +392,7 @@ class HeadphonesTab(QWidget):
                 idx = self.audio_combo.findData(active_audio)
                 if idx >= 0:
                     self.audio_combo.setCurrentIndex(idx)
+            self._active_audio = self.audio_combo.currentData()
         else:
             self.audio_combo.setEnabled(False)
         self._syncing = False
@@ -421,17 +433,28 @@ class HeadphonesTab(QWidget):
     def set_anc_mode(self, mode_id: int) -> None:
         if self._syncing:
             return
-        if self.device.set_anc_mode(mode_id):
-            self.state.anc_mode = mode_id
-            save_headphones_state(self.state)
-            self._update_anc_buttons(mode_id)
-            self.feedback_lbl.setText(f"ANC: {ANC_MODES.get(mode_id, mode_id)} ✓")
-        elif self.device.rfcomm_busy:
-            self._update_anc_buttons(self.state.anc_mode)
-            self.feedback_lbl.setText("Canal ocupado pelo telemóvel (dual-device)")
-        else:
-            self._update_anc_buttons(self.state.anc_mode)
-            self.feedback_lbl.setText("Não foi possível alterar o ANC")
+        self._update_anc_buttons(mode_id)
+        self.feedback_lbl.setText("A aplicar ANC...")
+
+        def _work() -> tuple[bool, bool]:
+            return self.device.set_anc_mode(mode_id), self.device.rfcomm_busy
+
+        def _done(res: object) -> None:
+            ok, busy = res or (False, False)
+            if ok:
+                self.state.anc_mode = mode_id
+                save_headphones_state(self.state)
+                self._update_anc_buttons(mode_id)
+                self.feedback_lbl.setText(f"ANC: {ANC_MODES.get(mode_id, mode_id)} ✓")
+            else:
+                self._update_anc_buttons(self.state.anc_mode)
+                self.feedback_lbl.setText(
+                    "Canal ocupado pelo telemóvel (dual-device)"
+                    if busy
+                    else "Não foi possível alterar o ANC"
+                )
+
+        self._submit(_work, _done)
 
     def _on_eq_changed(self, _index: int) -> None:
         if self._syncing:
@@ -440,43 +463,75 @@ class HeadphonesTab(QWidget):
         if preset is None:
             return
         preset_id = int(preset)
-        if self.device.set_eq_preset(preset_id):
-            self.state.eq_preset = preset_id
-            save_headphones_state(self.state)
-            self.feedback_lbl.setText(f"EQ: {self.eq_combo.currentText()} ✓")
-        elif self.device.rfcomm_busy:
-            self.feedback_lbl.setText("Canal ocupado pelo telemóvel (dual-device)")
-        else:
-            self.feedback_lbl.setText("Não foi possível alterar o EQ")
+        label = self.eq_combo.currentText()
+        self.feedback_lbl.setText("A aplicar EQ...")
+
+        def _work() -> tuple[bool, bool]:
+            return self.device.set_eq_preset(preset_id), self.device.rfcomm_busy
+
+        def _done(res: object) -> None:
+            ok, busy = res or (False, False)
+            if ok:
+                self.state.eq_preset = preset_id
+                save_headphones_state(self.state)
+                self.feedback_lbl.setText(f"EQ: {label} ✓")
+                return
+            # Repõe na lista o preset que os auscultadores realmente têm.
+            idx = self.eq_combo.findData(self.state.eq_preset)
+            if idx >= 0:
+                self._syncing = True
+                self.eq_combo.setCurrentIndex(idx)
+                self._syncing = False
+            self.feedback_lbl.setText(
+                "Canal ocupado pelo telemóvel (dual-device)"
+                if busy
+                else "Não foi possível alterar o EQ"
+            )
+
+        self._submit(_work, _done)
 
     def _apply_quick_profile(self, name: str, anc_mode: int, eq_preset: int) -> None:
-        ok_anc, ok_eq = self.device.apply_anc_and_eq(anc_mode, eq_preset)
-        if ok_anc or ok_eq:
-            if ok_anc:
-                self.state.anc_mode = anc_mode
-            if ok_eq:
-                self.state.eq_preset = eq_preset
-            save_headphones_state(self.state)
-            self._load_ui_from_state()
-            self.feedback_lbl.setText(f"Perfil aplicado: {name} ✓")
-        elif self.device.rfcomm_busy:
-            self.feedback_lbl.setText("Canal ocupado pelo telemóvel (dual-device)")
-        else:
-            self.feedback_lbl.setText("Não foi possível aplicar o perfil")
+        self.feedback_lbl.setText(f"A aplicar perfil {name}...")
+
+        def _work() -> tuple[bool, bool, bool]:
+            ok_anc, ok_eq = self.device.apply_anc_and_eq(anc_mode, eq_preset)
+            return ok_anc, ok_eq, self.device.rfcomm_busy
+
+        def _done(res: object) -> None:
+            ok_anc, ok_eq, busy = res or (False, False, False)
+            if ok_anc or ok_eq:
+                if ok_anc:
+                    self.state.anc_mode = anc_mode
+                if ok_eq:
+                    self.state.eq_preset = eq_preset
+                save_headphones_state(self.state)
+                self._load_ui_from_state()
+                self.feedback_lbl.setText(f"Perfil aplicado: {name} ✓")
+            elif busy:
+                self.feedback_lbl.setText("Canal ocupado pelo telemóvel (dual-device)")
+            else:
+                self.feedback_lbl.setText("Não foi possível aplicar o perfil")
+
+        self._submit(_work, _done)
 
     def _on_dual_toggled(self, checked: bool) -> None:
         if self._syncing:
             return
-        if self.device.set_dual_connection(checked):
-            self.state.dual_connection = checked
-            save_headphones_state(self.state)
-            estado = "ativada" if checked else "desativada"
-            self.feedback_lbl.setText(f"Ligação dupla {estado} ✓")
-        else:
-            self._syncing = True
-            self.dual_cb.setChecked(bool(self.state.dual_connection))
-            self._syncing = False
-            self.feedback_lbl.setText("Não foi possível alterar ligação dupla")
+        self.feedback_lbl.setText("A alterar ligação dupla...")
+
+        def _done(ok: object) -> None:
+            if ok:
+                self.state.dual_connection = checked
+                save_headphones_state(self.state)
+                estado = "ativada" if checked else "desativada"
+                self.feedback_lbl.setText(f"Ligação dupla {estado} ✓")
+            else:
+                self._syncing = True
+                self.dual_cb.setChecked(bool(self.state.dual_connection))
+                self._syncing = False
+                self.feedback_lbl.setText("Não foi possível alterar ligação dupla")
+
+        self._submit(lambda: self.device.set_dual_connection(checked), _done)
 
     def _on_audio_profile_changed(self, _index: int) -> None:
         if self._syncing or not self.state.mac:
@@ -484,10 +539,24 @@ class HeadphonesTab(QWidget):
         pid = self.audio_combo.currentData()
         if not pid:
             return
-        if set_audio_profile(self.state.mac, str(pid)):
-            self.feedback_lbl.setText(f"Áudio: {self.audio_combo.currentText()} ✓")
-        else:
+        mac = self.state.mac
+        label = self.audio_combo.currentText()
+        self.feedback_lbl.setText("A alterar perfil de áudio...")
+
+        def _done(ok: object) -> None:
+            if ok:
+                self._active_audio = str(pid)
+                self.feedback_lbl.setText(f"Áudio: {label} ✓")
+                return
+            # Repõe na lista o perfil que continua ativo.
+            idx = self.audio_combo.findData(self._active_audio)
+            if idx >= 0:
+                self._syncing = True
+                self.audio_combo.setCurrentIndex(idx)
+                self._syncing = False
             self.feedback_lbl.setText("Erro ao alterar perfil PipeWire")
+
+        self._submit(lambda: set_audio_profile(mac, str(pid)), _done)
 
     def _open_battery_history(self) -> None:
         dlg = BatteryHistoryDialog(
@@ -496,8 +565,10 @@ class HeadphonesTab(QWidget):
             current_pct=self.state.battery_pct,
             is_charging=False,
             parent=self,
+            idle_label="Bluetooth",
         )
         dlg.exec()
 
     def close_device(self) -> None:
         self._battery_timer.stop()
+        self._queue.stop()

@@ -97,7 +97,7 @@ class KeychronRGBDevice:
         return self.fd is not None
 
     def connect(self) -> str:
-        with hid_lock():
+        with hid_lock("keyboard"):
             self.close()
             candidates = [
                 (PRODUCT_ID, "USB-C"),
@@ -150,11 +150,14 @@ class KeychronRGBDevice:
                 break
 
     def _xfer(self, payload: list[int], timeout: float = 1.5) -> list[int]:
-        with hid_lock():
+        with hid_lock("keyboard"):
             if self.fd is None:
                 raise ConnectionError("Dispositivo não ligado.")
             pkt = bytes([0x00] + payload + [0] * (32 - len(payload)))
-            expected_cmd = payload[0]
+            # Nas leituras o teclado devolve [comando, canal, id do valor, dados...]: exigir os três
+            # evita aceitar a resposta atrasada de uma leitura anterior que deu timeout.
+            echo_len = 3 if payload[0] == CMD_CUSTOM_GET_VALUE and len(payload) >= 3 else 1
+            expected = bytes(payload[:echo_len])
             try:
                 self._drain_rx()
                 os.write(self.fd, pkt)
@@ -167,7 +170,7 @@ class KeychronRGBDevice:
                     if not ready:
                         raise TimeoutError("Tempo limite excedido ao comunicar com o teclado.")
                     resp = os.read(self.fd, 32)
-                    if resp and resp[0] == expected_cmd:
+                    if resp[:echo_len] == expected:
                         return list(resp)
             except TimeoutError:
                 raise
@@ -176,7 +179,7 @@ class KeychronRGBDevice:
                 raise ConnectionError(f"Erro de comunicação HID: {exc}") from exc
 
     def get_state(self) -> RGBState:
-        with hid_lock():
+        with hid_lock("keyboard"):
             proto = self._xfer([CMD_GET_PROTOCOL_VERSION])
             protocol_version = (proto[1] << 8) | proto[2]
             brightness = self._xfer([CMD_CUSTOM_GET_VALUE, RGB_CHANNEL_ID, VAL_BRIGHTNESS])[3]
@@ -216,7 +219,7 @@ class KeychronRGBDevice:
 
     def apply_and_save_rgb(self, eff: int, bri: int, spd: int, hue: int, sat: int) -> None:
         """Aplica todos os parâmetros RGB e grava cada campo na EEPROM (workaround da máscara VIA)."""
-        with hid_lock():
+        with hid_lock("keyboard"):
             # 1.º par limpa rgb_matrix_value_id_mask caso exista outro bit pendente;
             # se já estiver limpa, a 2.ª escrita tem valor idêntico e é ignorada pelo wear_leveling.
             self.set_effect(eff)
@@ -232,7 +235,7 @@ class KeychronRGBDevice:
 
     def disable_and_save(self) -> None:
         """Desliga o efeito RGB e grava na EEPROM para não reacender após sleep/indicadores."""
-        with hid_lock():
+        with hid_lock("keyboard"):
             # 1.º par limpa rgb_matrix_value_id_mask caso exista outro bit pendente;
             # 2.º par garante gravação de enable=0 (wear_leveling ignora bytes iguais na cache).
             self.set_effect(0)
