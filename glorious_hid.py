@@ -10,7 +10,7 @@ import select
 import time
 from dataclasses import dataclass, field
 
-from shared_utils import atomic_write_json, find_input_events, hid_lock
+from shared_utils import find_input_events, hid_lock, write_json_if_changed
 
 VENDOR_ID = 0x093A
 PID_USB = 0x821A
@@ -181,7 +181,7 @@ def load_mouse_state() -> MouseState:
 
 def save_mouse_state(state: MouseState) -> None:
     try:
-        atomic_write_json(MOUSE_STATE_PATH, state.to_dict())
+        write_json_if_changed(MOUSE_STATE_PATH, state.to_dict())
     except OSError:
         pass
 

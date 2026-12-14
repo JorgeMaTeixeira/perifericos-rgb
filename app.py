@@ -54,7 +54,7 @@ from battery_log import format_battery_summary, record_battery
 from battery_logic import BatteryAlerts, saver_should_be_active
 from headphones_tab import HeadphonesTab
 from mouse_tab import MouseTab
-from shared_utils import atomic_write_json, find_input_events
+from shared_utils import atomic_write_json, find_input_events, write_json_if_changed
 from task_queue import TaskQueue
 from via_hid import (
     DONGLE_PRODUCT_ID as KB_DONGLE_PID,
@@ -66,6 +66,7 @@ from via_hid import (
 
 PROFILES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles.json")
 KB_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keyboard_state.json")
+KB_BATTERY_TS_REFRESH_SEC = 1800.0
 DEFAULT_WINDOW_WIDTH = 767
 DEFAULT_WINDOW_HEIGHT = 846
 
@@ -419,6 +420,7 @@ class KeychronRGBWindow(QMainWindow):
         self._stop_monitors = threading.Event()
         self._last_active_effect = 1
         self._kb_battery_pct: int | None = self._load_kb_battery()
+        self._last_kb_saved: tuple[int | None, float] = (None, 0.0)
         self._kb_bat_window: deque[int] = deque(maxlen=5)
         self._kb_last_conn_mode: str = ""
         self._kb_alerts = BatteryAlerts()
@@ -1143,11 +1145,19 @@ class KeychronRGBWindow(QMainWindow):
                 pass
         return None
 
-    @staticmethod
-    def _save_kb_battery(pct: int) -> None:
+    def _save_kb_battery(self, pct: int) -> None:
+        now = time.time()
+        last_pct, last_ts = self._last_kb_saved
+        if (
+            pct == last_pct
+            and (now - last_ts) < KB_BATTERY_TS_REFRESH_SEC
+            and os.path.exists(KB_STATE_PATH)
+        ):
+            return
         try:
             # "ts" permite ao serviço ignorar leituras antigas.
-            atomic_write_json(KB_STATE_PATH, {"battery_pct": pct, "ts": round(time.time(), 1)})
+            atomic_write_json(KB_STATE_PATH, {"battery_pct": pct, "ts": round(now, 1)})
+            self._last_kb_saved = (pct, now)
         except OSError:
             pass
 
@@ -1255,13 +1265,15 @@ class KeychronRGBWindow(QMainWindow):
         else:
             pct = med
 
+        prev_pct = self._kb_battery_pct
         self._kb_battery_pct = pct
         self._last_kb_bat_ts = time.monotonic()
         self._save_kb_battery(pct)
-        record_battery("keyboard", pct, is_charging)
-        self._render_kb_battery(pct)
+        recorded = record_battery("keyboard", pct, is_charging)
+        if pct != prev_pct or recorded:
+            self._render_kb_battery(pct)
+            self._update_tray_tooltip()
         self._check_kb_battery_saver()
-        self._update_tray_tooltip()
         event = self._kb_alerts.update(pct, is_charging, *low_battery_alert_settings())
         notify_battery_event(event, "Keychron V6 Max", pct)
 
@@ -1341,7 +1353,7 @@ class KeychronRGBWindow(QMainWindow):
 
     @staticmethod
     def _save_profiles_file(profiles: dict[str, dict[str, int]]) -> None:
-        atomic_write_json(PROFILES_PATH, profiles, ensure_ascii=False)
+        write_json_if_changed(PROFILES_PATH, profiles, ensure_ascii=False)
 
     def _refresh_profile_combo(self, select_name: str | None = None) -> None:
         self.profile_combo.clear()

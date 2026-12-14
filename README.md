@@ -12,8 +12,8 @@ Aplicação desktop nativa em tema escuro (**PySide6**) para controlar a ilumina
 ## Requisitos
 
 - Linux com **Python 3.10+** (compilado com suporte `AF_BLUETOOTH` / `BTPROTO_RFCOMM`) e **PySide6**
-- **PyGObject** (`python3-gi`) para o serviço de automação detetar o bloqueio de ecrã e apagar as luzes antes de suspender/desligar. Sem ele o serviço funciona, mas avisa no log e perde essas duas funções.
-- **BlueZ** (`bluetoothctl`) e **PipeWire / PulseAudio** (`pactl`) para os **REDMI Headphones Neo**
+- **PyGObject** (`python3-gi`) para comunicação D-Bus nativa: deteção de bloqueio de ecrã e inibição de suspensão/shutdown no serviço de automação, e eventos de ligação/bateria do BlueZ (`org.bluez`) sem *polling* de subprocessos. Sem ele a app e o serviço continuam a funcionar (com fallback para `bluetoothctl` / `gdbus`), mas o serviço perde a reação à suspensão/shutdown.
+- **BlueZ** (via D-Bus `org.bluez`, com fallback `bluetoothctl`) e **PipeWire / PulseAudio** (`pactl`) para os **REDMI Headphones Neo**
 - Regras `udev` para o **Keychron** (`idVendor == "3434"`) e o **Glorious Model I 2** (`idVendor == "093a"`):
   - leitura/escrita em `/dev/hidraw*` (enviar comandos e ler a bateria);
   - leitura em `/dev/input/event*` (saber quando o teclado ou o rato acordam).
@@ -114,11 +114,11 @@ e com o dongle **Keychron Link (`3434:d030`)** na versão **`d.3.0`** + módulo 
 - `app.py` — Janela principal (`PySide6`), separador do teclado, bandeja do sistema (*system tray*), automação e instância única.
 - `via_hid.py` — Protocolo VIA/QMK por HID para o **Keychron V6 Max**.
 - `glorious_hid.py` & `mouse_tab.py` — Protocolo HID e separador do **Glorious Model I 2 Wireless**.
-- `redmi_bt.py` & `headphones_tab.py` — Cliente RFCOMM, integração `pactl` e separador dos **REDMI Headphones Neo**.
+- `redmi_bt.py` & `headphones_tab.py` — Cliente RFCOMM, ligação/bateria BlueZ via D-Bus, integração `pactl` e separador dos **REDMI Headphones Neo**.
 - `battery_log.py` & `battery_dialog.py` — Histórico de bateria persistente e gráfico de autonomia.
 - `battery_logic.py` — Regras de bateria partilhadas pela app e pelo serviço (avisos, poupança RGB, validade das leituras).
 - `task_queue.py` — Fila que executa comandos HID/Bluetooth fora da thread da interface, pela ordem pedida.
-- `shared_utils.py` — Bloqueio por dispositivo entre a app e o serviço, escrita atómica de JSON e deteção de dispositivos de entrada.
+- `shared_utils.py` — Bloqueio por dispositivo entre a app e o serviço, escrita atómica de JSON (com supressão de escritas sem alteração) e deteção de dispositivos de entrada.
 - `automation.py` — Cálculo solar, serviço de automação, monitorização GNOME D-Bus e notificações de bateria.
 - `tests/` — Testes automáticos sem hardware.
 
@@ -138,7 +138,7 @@ python3 -m unittest
 
 Os **REDMI Headphones Neo** utilizam **Bluetooth Classic RFCOMM** no **Canal 6** (UUID `0000fd2d-0000-1000-8000-00805f9b34fb`) com enquadramento binário `FE DC BA <flag> <opcode> <len:2B> <payload> EF` (protocolo Xiaomi/JieLi RCSP):
 
-- **`0x02`** — Informação do dispositivo e percentagem de bateria (com fallback passivo para `bluetoothctl info`).
+- **`0x02`** — Informação do dispositivo e percentagem de bateria (com fallback passivo para o BlueZ via D-Bus `org.bluez.Battery1` / `bluetoothctl`).
 - **`0x08`** — Modo de controlo de ruído (`0x00` Desligado, `0x01` Cancelamento de Ruído, `0x02` Transparência).
 - **`0xF2` / `0xF3`** — Leitura e escrita de atributos:
   - `0x0007`: Equalizador (`0x15` Som Balanceado, `0x05` Melhorar Graves, `0x06` Melhorar Agudos, `0x01` Melhorar Voz, `0x0A` Personalizado).

@@ -65,23 +65,74 @@ def hid_lock(device: str) -> Iterator[None]:
                     os.close(fd_to_close)
 
 
-def atomic_write_json(path: str, data: object, indent: int = 2, ensure_ascii: bool = True) -> None:
-    """Escreve JSON de forma atómica (ficheiro temporário no mesmo diretório + os.replace)."""
-    parent = os.path.dirname(os.path.abspath(path)) or "."
+_JSON_CACHE: dict[str, tuple[int, int, str]] = {}
+_JSON_CACHE_LOCK = threading.Lock()
+
+
+def _write_bytes_atomic(abs_path: str, raw_bytes: bytes) -> os.stat_result:
+    parent = os.path.dirname(abs_path) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=indent, ensure_ascii=ensure_ascii)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, abs_path)
+        return os.stat(abs_path)
     except Exception:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
         raise
+
+
+def atomic_write_json(path: str, data: object, indent: int = 2, ensure_ascii: bool = True) -> None:
+    """Escreve JSON de forma atómica (ficheiro temporário no mesmo diretório + os.replace)."""
+    abs_path = os.path.abspath(path)
+    payload = json.dumps(data, indent=indent, ensure_ascii=ensure_ascii)
+    st = _write_bytes_atomic(abs_path, payload.encode("utf-8"))
+    with _JSON_CACHE_LOCK:
+        _JSON_CACHE[abs_path] = (st.st_mtime_ns, st.st_size, payload)
+
+
+def write_json_if_changed(
+    path: str, data: object, indent: int = 2, ensure_ascii: bool = True
+) -> bool:
+    """Escreve JSON de forma atómica apenas se o conteúdo diferir do que já está em disco.
+
+    Devolve True se gravou o ficheiro, False se a escrita foi suprimida.
+    """
+    abs_path = os.path.abspath(path)
+    payload = json.dumps(data, indent=indent, ensure_ascii=ensure_ascii)
+    payload_bytes = payload.encode("utf-8")
+    try:
+        st = os.stat(abs_path)
+    except FileNotFoundError:
+        st = None
+
+    if st is not None:
+        with _JSON_CACHE_LOCK:
+            cached = _JSON_CACHE.get(abs_path)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            if cached[2] == payload:
+                return False
+        else:
+            try:
+                with open(abs_path, "r", encoding="utf-8") as f:
+                    existing = f.read()
+                if existing == payload or json.loads(existing) == data:
+                    with _JSON_CACHE_LOCK:
+                        _JSON_CACHE[abs_path] = (st.st_mtime_ns, st.st_size, payload)
+                    return False
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    new_st = _write_bytes_atomic(abs_path, payload_bytes)
+    with _JSON_CACHE_LOCK:
+        _JSON_CACHE[abs_path] = (new_st.st_mtime_ns, new_st.st_size, payload)
+    return True
 
 
 def find_input_events(vid: int, pids: tuple[int, ...], require_rel_xy: bool = False) -> list[str]:

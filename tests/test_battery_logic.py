@@ -1,7 +1,10 @@
+import os
 import time
 import unittest
 
+import battery_log
 from battery_logic import BatteryAlerts, is_reading_fresh, saver_should_be_active
+from tests.helpers import isolate_state
 
 
 class BatteryAlertsTest(unittest.TestCase):
@@ -52,6 +55,27 @@ class FreshnessTest(unittest.TestCase):
         self.assertFalse(is_reading_fresh(now - 7 * 3600))
         self.assertFalse(is_reading_fresh(None))
         self.assertFalse(is_reading_fresh("ontem"))
+
+
+class HistoryWriteSuppressionTest(unittest.TestCase):
+    def setUp(self):
+        isolate_state(self)
+
+    def test_repeated_unchanged_battery_readings_do_not_rewrite_history(self):
+        self.assertTrue(battery_log.record_battery("mouse", 80, False))
+        first_mtime = os.stat(battery_log.HISTORY_PATH).st_mtime_ns
+        time.sleep(0.02)
+        self.assertFalse(battery_log.record_battery("mouse", 80, False))
+        self.assertEqual(os.stat(battery_log.HISTORY_PATH).st_mtime_ns, first_mtime)
+        # Mesmo a carregar a 100%, leituras seguidas dentro da janela não reescrevem o ficheiro
+        self.assertTrue(battery_log.record_battery("mouse", 100, True))
+        charged_mtime = os.stat(battery_log.HISTORY_PATH).st_mtime_ns
+        time.sleep(0.02)
+        self.assertFalse(battery_log.record_battery("mouse", 100, True))
+        self.assertEqual(os.stat(battery_log.HISTORY_PATH).st_mtime_ns, charged_mtime)
+        # Mudança de percentagem grava de imediato
+        self.assertTrue(battery_log.record_battery("mouse", 99, False))
+        self.assertNotEqual(os.stat(battery_log.HISTORY_PATH).st_mtime_ns, charged_mtime)
 
 
 if __name__ == "__main__":

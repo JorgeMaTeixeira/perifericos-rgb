@@ -148,6 +148,7 @@ def isolate_gui(case: unittest.TestCase) -> None:
     patch(case, appmod.KeychronRGBWindow, "_is_autostart_enabled", lambda self: False)
     patch(case, headphones_tab, "find_connected_redmi_mac", lambda known_mac="": None)
     patch(case, headphones_tab, "read_bluez_battery", lambda mac: None)
+    patch(case, headphones_tab, "subscribe_bluez_changes", lambda cb: None)
     patch(case, headphones_tab, "get_audio_profiles", lambda mac: (None, []))
     patch(case, headphones_tab, "set_audio_profile", lambda mac, pid: True)
 
@@ -200,6 +201,37 @@ class MouseAlertTest(unittest.TestCase):
         self.assertEqual(self.notified((True, 35), [50, 34, 33, 41, 30]), [34, 30])
         self.assertEqual(self.notified((False, 20), [15, 10]), [])
         self.assertEqual(self.notified((True, 20), [21, 20, 24, 19, 25, 18]), [20, 18])
+
+    def test_unchanged_mouse_battery_frames_do_not_rewrite_disk(self):
+        qt_app()
+        isolate_gui(self)
+
+        class ConnectedMouse(AbsentMouse):
+            is_connected = True
+            conn_type = "receiver"
+            connection_label = "2.4G Wireless"
+            next_pct = 82
+
+            def connect(self):
+                return "/dev/fake"
+
+            def poll_battery_frame(self):
+                return self.next_pct
+
+        patch(self, mouse_tab, "GloriousMouseDevice", ConnectedMouse)
+        tab = mouse_tab.MouseTab()
+        tab._battery_timer.stop()
+        self.addCleanup(tab.close_device)
+
+        tab._poll_battery()
+        state_mtime = os.stat(mouse_tab.MOUSE_STATE_PATH).st_mtime_ns
+        time.sleep(0.02)
+        tab._poll_battery()
+        self.assertEqual(os.stat(mouse_tab.MOUSE_STATE_PATH).st_mtime_ns, state_mtime)
+
+        ConnectedMouse.next_pct = 81
+        tab._poll_battery()
+        self.assertNotEqual(os.stat(mouse_tab.MOUSE_STATE_PATH).st_mtime_ns, state_mtime)
 
 
 class HeadphonesTabTest(unittest.TestCase):

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
 
-from shared_utils import atomic_write_json
+from shared_utils import write_json_if_changed
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HISTORY_PATH = os.path.join(BASE_DIR, "battery_history.json")
@@ -16,31 +17,62 @@ MIN_SAMPLE_INTERVAL_SEC = 1800  # 30 minutos (registo periódico)
 MIN_CHANGE_INTERVAL_SEC = 300   # 5 minutos mínimos entre registos de variação
 
 
+_HISTORY_CACHE: tuple[str, int, int, dict] | None = None
+
+
 def _load_history() -> dict:
-    if os.path.exists(HISTORY_PATH):
-        try:
-            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-        except (OSError, json.JSONDecodeError):
-            pass
+    global _HISTORY_CACHE
+    abs_path = os.path.abspath(HISTORY_PATH)
+    try:
+        st = os.stat(abs_path)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        st = None
+
+    if (
+        st is not None
+        and _HISTORY_CACHE is not None
+        and _HISTORY_CACHE[0] == abs_path
+        and _HISTORY_CACHE[1] == st.st_mtime_ns
+        and _HISTORY_CACHE[2] == st.st_size
+    ):
+        return copy.deepcopy(_HISTORY_CACHE[3])
+
+    try:
+        with open(abs_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            if st is not None:
+                _HISTORY_CACHE = (abs_path, st.st_mtime_ns, st.st_size, copy.deepcopy(data))
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
     return {}
 
 
 def _save_history(data: dict) -> None:
+    global _HISTORY_CACHE
     try:
-        atomic_write_json(HISTORY_PATH, data)
+        write_json_if_changed(HISTORY_PATH, data)
+        abs_path = os.path.abspath(HISTORY_PATH)
+        st = os.stat(abs_path)
+        _HISTORY_CACHE = (abs_path, st.st_mtime_ns, st.st_size, copy.deepcopy(data))
     except OSError:
         pass
 
 
-def record_battery(device_key: str, pct: int, is_charging: bool) -> None:
-    """Regista uma leitura de bateria e atualiza a marca de última carga."""
+def record_battery(device_key: str, pct: int, is_charging: bool) -> bool:
+    """Regista uma leitura de bateria e atualiza a marca de última carga.
+
+    Devolve True apenas quando o histórico em disco foi efetivamente alterado.
+    """
     now = time.time()
+    pct_int = int(pct)
     data = _load_history()
     entry = data.get(device_key)
-    if not isinstance(entry, dict):
+    is_new_entry = not isinstance(entry, dict)
+    if is_new_entry:
         entry = {"samples": []}
 
     prev_pct = entry.get("last_pct")
@@ -49,12 +81,21 @@ def record_battery(device_key: str, pct: int, is_charging: bool) -> None:
         samples = []
 
     # Deteta carga completa ou aumento significativo de carga
-    if (is_charging and pct >= 95) or (
-        isinstance(prev_pct, int) and pct >= prev_pct + 10
-    ):
+    charged_updated = False
+    prev_charged = entry.get("last_charged_ts")
+    if isinstance(prev_pct, int) and pct_int >= prev_pct + 10:
         entry["last_charged_ts"] = now
-    elif pct == 100 and "last_charged_ts" not in entry:
+        charged_updated = True
+    elif is_charging and pct_int >= 95:
+        if (
+            not isinstance(prev_charged, (int, float))
+            or (now - float(prev_charged)) >= MIN_CHANGE_INTERVAL_SEC
+        ):
+            entry["last_charged_ts"] = now
+            charged_updated = True
+    elif pct_int == 100 and "last_charged_ts" not in entry:
         entry["last_charged_ts"] = now
+        charged_updated = True
 
     should_append = False
     if not samples:
@@ -62,7 +103,7 @@ def record_battery(device_key: str, pct: int, is_charging: bool) -> None:
     else:
         last_s = samples[-1]
         dt = now - float(last_s.get("ts", 0))
-        dp = abs(pct - int(last_s.get("pct", pct)))
+        dp = abs(pct_int - int(last_s.get("pct", pct_int)))
         if (
             bool(last_s.get("charging")) != is_charging
             or dt >= MIN_SAMPLE_INTERVAL_SEC
@@ -70,16 +111,20 @@ def record_battery(device_key: str, pct: int, is_charging: bool) -> None:
         ):
             should_append = True
 
+    if not (is_new_entry or should_append or charged_updated or prev_pct != pct_int):
+        return False
+
     if should_append:
-        samples.append({"ts": round(now, 1), "pct": int(pct), "charging": bool(is_charging)})
+        samples.append({"ts": round(now, 1), "pct": pct_int, "charging": bool(is_charging)})
         if len(samples) > MAX_SAMPLES:
             samples = samples[-MAX_SAMPLES:]
 
-    entry["last_pct"] = int(pct)
+    entry["last_pct"] = pct_int
     entry["last_seen_ts"] = round(now, 1)
     entry["samples"] = samples
     data[device_key] = entry
     _save_history(data)
+    return True
 
 
 def _format_duration(seconds: float) -> str:

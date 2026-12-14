@@ -8,9 +8,11 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
+from typing import Callable
 
-from shared_utils import atomic_write_json
+from shared_utils import write_json_if_changed
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HEADPHONES_STATE_PATH = os.path.join(BASE_DIR, "headphones_state.json")
@@ -82,7 +84,7 @@ def load_headphones_state() -> HeadphonesState:
 
 def save_headphones_state(state: HeadphonesState) -> None:
     try:
-        atomic_write_json(HEADPHONES_STATE_PATH, asdict(state))
+        write_json_if_changed(HEADPHONES_STATE_PATH, asdict(state))
     except OSError:
         pass
 
@@ -102,8 +104,212 @@ def pick_headphones_mac(devices: list[tuple[str, str]], known_mac: str = "") -> 
     return None
 
 
-def find_connected_redmi_mac(known_mac: str = "") -> str | None:
-    """Procura o endereço MAC dos REDMI Headphones Neo ligados via bluetoothctl."""
+_SYS_BUS_LOCK = threading.Lock()
+_SYS_BUS: object | None = None
+
+
+def _load_gio() -> tuple[object, object] | None:
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+
+        return Gio, GLib
+    except Exception:
+        return None
+
+
+def _get_system_bus() -> tuple[object, object, object] | None:
+    """Devolve (bus, Gio, GLib) reutilizando a ligação ao D-Bus de sistema; None se indisponível."""
+    global _SYS_BUS
+    loaded = _load_gio()
+    if loaded is None:
+        return None
+    Gio, GLib = loaded
+    with _SYS_BUS_LOCK:
+        if _SYS_BUS is None or _SYS_BUS.is_closed():
+            try:
+                _SYS_BUS = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            except Exception:
+                _SYS_BUS = None
+                return None
+        return _SYS_BUS, Gio, GLib
+
+
+def _bluez_managed_objects() -> dict | None:
+    """Lê a árvore de objetos do BlueZ via D-Bus (sem lançar subprocessos); None se indisponível."""
+    ctx = _get_system_bus()
+    if ctx is None:
+        return None
+    bus, Gio, GLib = ctx
+    try:
+        res = bus.call_sync(
+            "org.bluez",
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            None,
+            GLib.VariantType("(a{oa{sa{sv}}})"),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        unpacked = res.unpack()[0]
+        return unpacked if isinstance(unpacked, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_battery_pct(ifaces: dict) -> int | None:
+    bat = ifaces.get("org.bluez.Battery1")
+    if not isinstance(bat, dict):
+        return None
+    pct = bat.get("Percentage")
+    if isinstance(pct, int) and not isinstance(pct, bool):
+        return max(0, min(100, pct))
+    return None
+
+
+def parse_bluez_managed_objects(
+    objects: dict, known_mac: str = ""
+) -> tuple[str | None, int | None]:
+    """Extrai (mac_ligado, bateria_%) dos objetos geridos pelo org.bluez."""
+    connected: list[tuple[str, str]] = []
+    batteries: dict[str, int] = {}
+    for ifaces in objects.values():
+        if not isinstance(ifaces, dict):
+            continue
+        dev = ifaces.get("org.bluez.Device1")
+        if not isinstance(dev, dict):
+            continue
+        addr = str(dev.get("Address") or "").strip().upper()
+        if not addr:
+            continue
+        pct = _extract_battery_pct(ifaces)
+        if pct is not None:
+            batteries[addr] = pct
+        if bool(dev.get("Connected")):
+            label = str(dev.get("Alias") or dev.get("Name") or "").strip()
+            connected.append((addr, label))
+    mac = pick_headphones_mac(connected, known_mac)
+    if not mac:
+        return None, None
+    return mac, batteries.get(mac)
+
+
+def parse_bluez_battery_for_mac(objects: dict, mac: str) -> int | None:
+    """Extrai a % de bateria (org.bluez.Battery1) para um MAC específico."""
+    target = mac.strip().upper()
+    if not target:
+        return None
+    for ifaces in objects.values():
+        if not isinstance(ifaces, dict):
+            continue
+        dev = ifaces.get("org.bluez.Device1")
+        if not isinstance(dev, dict):
+            continue
+        if str(dev.get("Address") or "").strip().upper() == target:
+            return _extract_battery_pct(ifaces)
+    return None
+
+
+def _is_relevant_bluez_signal(signal_name: str, params_tuple: tuple) -> bool:
+    """Filtra sinais do BlueZ para ignorar ruído (RSSI, anúncios BLE, etc.)."""
+    if signal_name == "PropertiesChanged" and len(params_tuple) >= 3:
+        iface, changed, invalidated = params_tuple[0], params_tuple[1], params_tuple[2]
+        keys = set(changed.keys() if isinstance(changed, dict) else ()) | set(invalidated or ())
+        if iface == "org.bluez.Device1":
+            return bool(keys & {"Connected", "Alias", "Name"})
+        if iface == "org.bluez.Battery1":
+            return "Percentage" in keys
+        return False
+    if signal_name in ("InterfacesAdded", "InterfacesRemoved") and len(params_tuple) >= 2:
+        ifaces = params_tuple[1]
+        names = set(ifaces.keys() if isinstance(ifaces, dict) else (ifaces or ()))
+        return bool(names & {"org.bluez.Device1", "org.bluez.Battery1"})
+    if signal_name == "NameOwnerChanged" and len(params_tuple) >= 1:
+        return params_tuple[0] == "org.bluez"
+    return False
+
+
+def subscribe_bluez_changes(callback: Callable[[], None]) -> Callable[[], None] | None:
+    """Subscreve alterações de ligação e bateria no org.bluez via D-Bus.
+
+    Devolve uma função `unsubscribe()`, ou None se o D-Bus/PyGObject não estiver disponível.
+    """
+    ctx = _get_system_bus()
+    if ctx is None:
+        return None
+    bus, Gio, _GLib = ctx
+
+    def _on_signal(
+        _conn: object, _sender: str, _path: str, _iface: str, sig: str, params: object
+    ) -> None:
+        try:
+            unpacked = params.unpack()
+        except Exception:
+            return
+        if _is_relevant_bluez_signal(sig, unpacked):
+            callback()
+
+    sub_ids: list[int] = []
+    try:
+        sub_ids.append(
+            bus.signal_subscribe(
+                "org.bluez",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_signal,
+            )
+        )
+        for sig_name in ("InterfacesAdded", "InterfacesRemoved"):
+            sub_ids.append(
+                bus.signal_subscribe(
+                    "org.bluez",
+                    "org.freedesktop.DBus.ObjectManager",
+                    sig_name,
+                    None,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    _on_signal,
+                )
+            )
+        sub_ids.append(
+            bus.signal_subscribe(
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                "org.bluez",
+                Gio.DBusSignalFlags.NONE,
+                _on_signal,
+            )
+        )
+    except Exception:
+        for sid in sub_ids:
+            try:
+                bus.signal_unsubscribe(sid)
+            except Exception:
+                pass
+        return None
+
+    def _unsubscribe() -> None:
+        for sid in sub_ids:
+            try:
+                bus.signal_unsubscribe(sid)
+            except Exception:
+                pass
+        sub_ids.clear()
+
+    return _unsubscribe
+
+
+def _find_connected_redmi_mac_cli(known_mac: str = "") -> str | None:
+    """Fallback via bluetoothctl caso PyGObject / D-Bus não esteja disponível."""
     try:
         out = subprocess.check_output(
             ["bluetoothctl", "devices", "Connected"],
@@ -122,10 +328,16 @@ def find_connected_redmi_mac(known_mac: str = "") -> str | None:
     return pick_headphones_mac(devices, known_mac)
 
 
-def read_bluez_battery(mac: str) -> int | None:
-    """Lê a percentagem de bateria diretamente do BlueZ via bluetoothctl info."""
-    if not mac:
-        return None
+def find_connected_redmi_mac(known_mac: str = "") -> str | None:
+    """Procura o endereço MAC dos REDMI Headphones Neo ligados (D-Bus org.bluez, fallback bluetoothctl)."""
+    objs = _bluez_managed_objects()
+    if objs is not None:
+        return parse_bluez_managed_objects(objs, known_mac)[0]
+    return _find_connected_redmi_mac_cli(known_mac)
+
+
+def _read_bluez_battery_cli(mac: str) -> int | None:
+    """Fallback via bluetoothctl info caso PyGObject / D-Bus não esteja disponível."""
     try:
         out = subprocess.check_output(
             ["bluetoothctl", "info", mac],
@@ -139,6 +351,16 @@ def read_bluez_battery(mac: str) -> int | None:
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return None
+
+
+def read_bluez_battery(mac: str) -> int | None:
+    """Lê a percentagem de bateria diretamente do BlueZ (D-Bus org.bluez, fallback bluetoothctl)."""
+    if not mac:
+        return None
+    objs = _bluez_managed_objects()
+    if objs is not None:
+        return parse_bluez_battery_for_mac(objs, mac)
+    return _read_bluez_battery_cli(mac)
 
 
 class RedmiHeadphonesDevice:

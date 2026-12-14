@@ -21,7 +21,7 @@ from glorious_hid import (
     load_mouse_state,
     save_mouse_state,
 )
-from shared_utils import atomic_write_json, find_input_events
+from shared_utils import atomic_write_json, find_input_events, write_json_if_changed
 from via_hid import DONGLE_PRODUCT_ID as KB_DONGLE_PID
 from via_hid import PRODUCT_ID as KB_USB_PID
 from via_hid import VENDOR_ID as KB_VID
@@ -110,21 +110,43 @@ def get_sun_times(day: date | None = None) -> tuple[datetime, datetime]:
     return sunrise, sunset
 
 
+_CONFIG_CACHE: tuple[str, int, int, dict] | None = None
+
+
 def load_config() -> dict:
+    global _CONFIG_CACHE
     cfg = dict(DEFAULT_CONFIG)
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                cfg.update(data)
-        except (OSError, json.JSONDecodeError):
-            pass
+    abs_path = os.path.abspath(CONFIG_PATH)
+    try:
+        st = os.stat(abs_path)
+    except FileNotFoundError:
+        return cfg
+    except OSError:
+        st = None
+
+    if (
+        st is not None
+        and _CONFIG_CACHE is not None
+        and _CONFIG_CACHE[0] == abs_path
+        and _CONFIG_CACHE[1] == st.st_mtime_ns
+        and _CONFIG_CACHE[2] == st.st_size
+    ):
+        return dict(_CONFIG_CACHE[3])
+
+    try:
+        with open(abs_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cfg.update(data)
+            if st is not None:
+                _CONFIG_CACHE = (abs_path, st.st_mtime_ns, st.st_size, dict(cfg))
+    except (OSError, json.JSONDecodeError):
+        pass
     return cfg
 
 
 def save_config(cfg: dict) -> None:
-    atomic_write_json(CONFIG_PATH, cfg, ensure_ascii=False)
+    write_json_if_changed(CONFIG_PATH, cfg, ensure_ascii=False)
 
 
 def low_battery_alert_settings(cfg: dict | None = None) -> tuple[bool, int]:
@@ -325,8 +347,32 @@ def is_night_now(cfg: dict, now: datetime | None = None) -> tuple[bool, str]:
     return night, f"Nascer {sunrise.strftime('%H:%M')} · Pôr do sol {sunset.strftime('%H:%M')}"
 
 
-def query_screen_locked() -> bool | None:
-    """Pergunta ao GNOME se o ecrã está bloqueado; None se não for possível saber."""
+_SESS_BUS_LOCK = threading.Lock()
+_SESS_BUS: object | None = None
+
+
+def _get_session_bus() -> tuple[object, object, object] | None:
+    """Devolve (bus, Gio, GLib) reutilizando a ligação ao D-Bus de sessão; None se indisponível."""
+    global _SESS_BUS
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+    except Exception:
+        return None
+    with _SESS_BUS_LOCK:
+        if _SESS_BUS is None or _SESS_BUS.is_closed():
+            try:
+                _SESS_BUS = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            except Exception:
+                _SESS_BUS = None
+                return None
+        return _SESS_BUS, Gio, GLib
+
+
+def _query_screen_locked_cli() -> bool | None:
+    """Fallback via gdbus caso PyGObject não esteja disponível."""
     try:
         res = subprocess.run(
             [
@@ -349,6 +395,29 @@ def query_screen_locked() -> bool | None:
     if res.returncode != 0:
         return None
     return "true" in res.stdout.lower()
+
+
+def query_screen_locked() -> bool | None:
+    """Pergunta ao GNOME se o ecrã está bloqueado (via Gio D-Bus, com fallback gdbus)."""
+    ctx = _get_session_bus()
+    if ctx is not None:
+        bus, Gio, GLib = ctx
+        try:
+            res = bus.call_sync(
+                "org.gnome.ScreenSaver",
+                "/org/gnome/ScreenSaver",
+                "org.gnome.ScreenSaver",
+                "GetActive",
+                None,
+                GLib.VariantType("(b)"),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            return bool(res.unpack()[0])
+        except Exception:
+            return None
+    return _query_screen_locked_cli()
 
 
 def is_screen_locked() -> bool:
@@ -883,14 +952,12 @@ def run_daemon() -> int:
                 exc,
             )
 
-        try:
-            sess_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        except Exception as exc:
-            sess_bus = None
+        sess_ctx = _get_session_bus()
+        sess_bus = sess_ctx[0] if sess_ctx is not None else None
+        if sess_bus is None:
             log.warning(
-                "D-Bus de sessão indisponível (%s): o bloqueio de ecrã só é detetado por "
-                "consulta periódica.",
-                exc,
+                "D-Bus de sessão indisponível: o bloqueio de ecrã só é detetado por "
+                "consulta periódica."
             )
 
         inhibit_fd: int | None = (

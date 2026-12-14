@@ -315,6 +315,32 @@ class StateFilesTest(unittest.TestCase):
         self.assertNotEqual(automation._applied_key("on", "override"), automation._applied_key("on", "auto"))
         self.assertEqual(automation._applied_key("off", "lock"), automation._applied_key("off", "auto"))
 
+    def test_identical_config_is_not_rewritten(self):
+        automation.save_config(CFG)
+        first = os.stat(automation.CONFIG_PATH).st_mtime_ns
+        time.sleep(0.02)
+        automation.save_config(dict(CFG))
+        self.assertEqual(os.stat(automation.CONFIG_PATH).st_mtime_ns, first)
+        updated = {**CFG, "low_battery_threshold": 35}
+        automation.save_config(updated)
+        self.assertNotEqual(os.stat(automation.CONFIG_PATH).st_mtime_ns, first)
+        self.assertEqual(automation.load_config()["low_battery_threshold"], 35)
+
+    def test_screen_lock_query_uses_gio_dbus_without_spawning_gdbus(self):
+        class FakeVariant:
+            def unpack(self):
+                return (True,)
+
+        class FakeBus:
+            def call_sync(self, *args):
+                return FakeVariant()
+
+        fake_gio = mock.MagicMock()
+        fake_glib = mock.MagicMock()
+        with mock.patch.object(automation, "_get_session_bus", return_value=(FakeBus(), fake_gio, fake_glib)), \
+             mock.patch.object(automation.subprocess, "run", side_effect=AssertionError("não deve chamar gdbus")):
+            self.assertTrue(automation.query_screen_locked())
+
 
 if __name__ == "__main__":
     unittest.main()

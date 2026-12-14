@@ -41,6 +41,10 @@ from glorious_hid import (
     save_mouse_state,
 )
 
+# Intervalo mínimo para regravar apenas a marca temporal da bateria quando a % não muda
+# (muito abaixo das 6h de READING_MAX_AGE_SEC usadas pelo serviço de automação).
+BATTERY_TS_REFRESH_SEC = 1800.0
+
 MOUSE_COLOR_PRESETS: list[tuple[str, tuple[int, int, int], str]] = [
     ("Branco", (255, 255, 255), "#ffffff"),
     ("Vermelho", (255, 40, 40), "#ff3b30"),
@@ -623,12 +627,23 @@ class MouseTab(QWidget):
         self._reconnect_ticks = 0
         pct = self.device.poll_battery_frame()
         if pct is not None:
+            now = time.time()
+            prev_pct = self.state.battery_pct
+            pct_changed = pct != prev_pct
+            ts_stale = (
+                self.state.battery_ts is None
+                or (now - self.state.battery_ts) >= BATTERY_TS_REFRESH_SEC
+                or not os.path.exists(MOUSE_STATE_PATH)
+            )
             self.state.battery_pct = pct
-            self.state.battery_ts = round(time.time(), 1)
-            self._persist_state()
-            record_battery("mouse", pct, self.device.conn_type == "usb")
-            self._render_battery(pct)
-            self._update_battery_note()
+            if pct_changed or ts_stale:
+                self.state.battery_ts = round(now, 1)
+                self._persist_state()
+            recorded = record_battery("mouse", pct, self.device.conn_type == "usb")
+            if pct_changed or recorded:
+                self._render_battery(pct)
+                self._update_battery_note()
+                self.batteryUpdated.emit()
             self._check_low_battery_alert(pct)
             cfg = load_auto_config()
             self.check_battery_saver(
@@ -636,7 +651,6 @@ class MouseTab(QWidget):
                 int(cfg.get("battery_saver_threshold", 20)),
                 int(cfg.get("battery_saver_brightness_pct", 15)),
             )
-            self.batteryUpdated.emit()
 
     def _check_low_battery_alert(self, pct: int) -> None:
         event = self._alerts.update(

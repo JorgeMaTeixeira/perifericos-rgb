@@ -103,6 +103,27 @@ class AtomicWriteTest(unittest.TestCase):
             self.assertEqual(f.read().replace(" ", "").replace("\n", ""), '{"a":2}')
         self.assertEqual([n for n in os.listdir(folder) if n.startswith(".tmp_")], [])
 
+    def test_write_json_if_changed_suppresses_identical_writes(self):
+        folder = os.environ["XDG_RUNTIME_DIR"]
+        path = os.path.join(folder, "if_changed.json")
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        self.assertTrue(shared_utils.write_json_if_changed(path, {"a": 1, "b": [2, 3]}))
+        first_mtime = os.stat(path).st_mtime_ns
+        time.sleep(0.02)
+        # Cache quente: não reescreve
+        self.assertFalse(shared_utils.write_json_if_changed(path, {"a": 1, "b": [2, 3]}))
+        self.assertEqual(os.stat(path).st_mtime_ns, first_mtime)
+        # Cache fria (outro processo / arranque): lê e confirma que já é igual sem reescrever
+        shared_utils._JSON_CACHE.clear()
+        self.assertFalse(shared_utils.write_json_if_changed(path, {"a": 1, "b": [2, 3]}))
+        self.assertEqual(os.stat(path).st_mtime_ns, first_mtime)
+        # Conteúdo diferente: grava
+        self.assertTrue(shared_utils.write_json_if_changed(path, {"a": 2, "b": [2, 3]}))
+        self.assertNotEqual(os.stat(path).st_mtime_ns, first_mtime)
+
 
 class MouseReportsTest(unittest.TestCase):
     def test_lighting_reports_per_connection(self):

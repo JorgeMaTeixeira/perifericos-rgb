@@ -34,8 +34,11 @@ from redmi_bt import (
     read_bluez_battery,
     save_headphones_state,
     set_audio_profile,
+    subscribe_bluez_changes,
 )
 from task_queue import TaskQueue
+
+_DEFAULT_FIND_MAC = find_connected_redmi_mac
 
 
 class HeadphonesTab(QWidget):
@@ -43,6 +46,7 @@ class HeadphonesTab(QWidget):
 
     batteryUpdated = Signal()
     _passivePollCompleted = Signal(object, object)
+    _bluezChanged = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -54,13 +58,21 @@ class HeadphonesTab(QWidget):
         self._alerts = BatteryAlerts()
         self._anc_buttons: dict[int, QPushButton] = {}
         self._active_audio: str | None = None  # perfil de áudio realmente ativo
+        self._bluez_unsub: Callable[[], None] | None = None
 
         self._passivePollCompleted.connect(self._on_passive_poll_completed)
+
+        self._bluez_debounce = QTimer(self)
+        self._bluez_debounce.setSingleShot(True)
+        self._bluez_debounce.setInterval(150)
+        self._bluez_debounce.timeout.connect(self._poll_battery_passive)
+        self._bluezChanged.connect(self._bluez_debounce.start)
 
         # Fila única: as operações RFCOMM/pactl correm em série fora da thread da interface
         # (o canal RFCOMM só aceita uma ligação de cada vez).
         self._queue = TaskQueue(self)
 
+        # Fallback por polling apenas quando a subscrição de sinais D-Bus (org.bluez) não está disponível.
         self._battery_timer = QTimer(self)
         self._battery_timer.setInterval(15000)
         self._battery_timer.timeout.connect(self._poll_battery_passive)
@@ -68,7 +80,10 @@ class HeadphonesTab(QWidget):
         self._build_ui()
         self._load_ui_from_state()
         self.connect_and_sync()
-        self._battery_timer.start()
+        if find_connected_redmi_mac is _DEFAULT_FIND_MAC:
+            self._bluez_unsub = subscribe_bluez_changes(self._bluezChanged.emit)
+        if self._bluez_unsub is None:
+            self._battery_timer.start()
 
     def _submit(self, work: Callable[[], object], on_done: Callable[[object], None]) -> None:
         """Agenda `work` na fila; `on_done(resultado)` corre na thread da interface (None se falhar)."""
@@ -571,4 +586,8 @@ class HeadphonesTab(QWidget):
 
     def close_device(self) -> None:
         self._battery_timer.stop()
+        self._bluez_debounce.stop()
+        if self._bluez_unsub is not None:
+            self._bluez_unsub()
+            self._bluez_unsub = None
         self._queue.stop()

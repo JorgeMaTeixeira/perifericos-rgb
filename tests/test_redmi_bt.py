@@ -1,8 +1,14 @@
 import json
 import unittest
+from unittest import mock
 
 import redmi_bt
-from redmi_bt import RedmiHeadphonesDevice, pick_headphones_mac
+from redmi_bt import (
+    RedmiHeadphonesDevice,
+    parse_bluez_battery_for_mac,
+    parse_bluez_managed_objects,
+    pick_headphones_mac,
+)
 
 HEADPHONES = ("AA:BB:CC:DD:EE:01", "REDMI Headphones Neo")
 PHONE = ("AA:BB:CC:DD:EE:02", "Redmi Note 13")
@@ -77,6 +83,78 @@ class RcspFramesTest(unittest.TestCase):
         attr = bytes([0x00, 0x05, 3, 0x00, 0x0B, 2])
         self.assertEqual(RedmiHeadphonesDevice._parse_attr_payload(attr), bytes([2]))
         self.assertIsNone(RedmiHeadphonesDevice._parse_attr_payload(bytes([0x01, 0x05, 3, 0, 0x0B, 2])))
+
+
+class BluezDbusTest(unittest.TestCase):
+    def test_parses_connected_headphones_and_battery_from_managed_objects(self):
+        objects = {
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02": {
+                "org.bluez.Device1": {
+                    "Address": "AA:BB:CC:DD:EE:02",
+                    "Alias": "Redmi Note 13",
+                    "Connected": True,
+                },
+                "org.bluez.Battery1": {"Percentage": 90},
+            },
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01": {
+                "org.bluez.Device1": {
+                    "Address": "aa:bb:cc:dd:ee:01",
+                    "Name": "REDMI Headphones Neo",
+                    "Connected": False,
+                },
+                "org.bluez.Battery1": {"Percentage": 80},
+            },
+        }
+        self.assertEqual(parse_bluez_managed_objects(objects), (None, None))
+
+        objects["/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01"]["org.bluez.Device1"]["Connected"] = True
+        self.assertEqual(parse_bluez_managed_objects(objects), ("AA:BB:CC:DD:EE:01", 80))
+        self.assertEqual(parse_bluez_battery_for_mac(objects, "aa:bb:cc:dd:ee:01"), 80)
+        self.assertIsNone(parse_bluez_battery_for_mac(objects, "AA:BB:CC:DD:EE:99"))
+
+    def test_dbus_path_never_spawns_bluetoothctl_and_falls_back_when_unavailable(self):
+        objects = {
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01": {
+                "org.bluez.Device1": {
+                    "Address": "AA:BB:CC:DD:EE:01",
+                    "Alias": "REDMI Headphones Neo",
+                    "Connected": False,
+                }
+            }
+        }
+        with mock.patch.object(redmi_bt, "_bluez_managed_objects", return_value=objects), \
+             mock.patch.object(redmi_bt.subprocess, "check_output", side_effect=AssertionError("não deve chamar bluetoothctl")):
+            self.assertIsNone(redmi_bt.find_connected_redmi_mac())
+            self.assertIsNone(redmi_bt.read_bluez_battery("AA:BB:CC:DD:EE:01"))
+
+        cli_devices = "Device AA:BB:CC:DD:EE:01 REDMI Headphones Neo\n"
+        cli_info = "\tBattery Percentage: 0x46 (70)\n"
+        with mock.patch.object(redmi_bt, "_bluez_managed_objects", return_value=None), \
+             mock.patch.object(redmi_bt.subprocess, "check_output", side_effect=[cli_devices, cli_info]):
+            self.assertEqual(redmi_bt.find_connected_redmi_mac(), "AA:BB:CC:DD:EE:01")
+            self.assertEqual(redmi_bt.read_bluez_battery("AA:BB:CC:DD:EE:01"), 70)
+
+    def test_signal_filter_ignores_ble_rssi_noise(self):
+        self.assertFalse(
+            redmi_bt._is_relevant_bluez_signal(
+                "PropertiesChanged", ("org.bluez.Device1", {"RSSI": -62}, [])
+            )
+        )
+        self.assertTrue(
+            redmi_bt._is_relevant_bluez_signal(
+                "PropertiesChanged", ("org.bluez.Device1", {"Connected": True}, [])
+            )
+        )
+        self.assertTrue(
+            redmi_bt._is_relevant_bluez_signal(
+                "PropertiesChanged", ("org.bluez.Battery1", {"Percentage": 65}, [])
+            )
+        )
+        self.assertTrue(
+            redmi_bt._is_relevant_bluez_signal(
+                "InterfacesAdded", ("/org/bluez/hci0/dev_X", {"org.bluez.Battery1": {}})
+            )
+        )
 
 
 if __name__ == "__main__":
