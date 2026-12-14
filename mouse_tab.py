@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import socket
 import time
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSocketNotifier, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QColorDialog,
@@ -44,6 +45,7 @@ from glorious_hid import (
 # Intervalo mínimo para regravar apenas a marca temporal da bateria quando a % não muda
 # (muito abaixo das 6h de READING_MAX_AGE_SEC usadas pelo serviço de automação).
 BATTERY_TS_REFRESH_SEC = 1800.0
+NETLINK_KOBJECT_UEVENT = 15
 
 MOUSE_COLOR_PRESETS: list[tuple[str, tuple[int, int, int], str]] = [
     ("Branco", (255, 255, 255), "#ffffff"),
@@ -73,6 +75,11 @@ class MouseTab(QWidget):
         self._saver_active = False
         self._pre_saver_brightness: int | None = None
         self._reconnect_ticks = 0
+        self._fallback_sync_ticks = 0
+        self._awaiting_post_charge_reading = False
+        self._hid_notifiers: dict[int, QSocketNotifier] = {}
+        self._udev_sock: socket.socket | None = None
+        self._udev_notifier: QSocketNotifier | None = None
         self._last_active_effect = (
             self.state.effect if self.state.effect > 0 else self.state.last_active_effect
         )
@@ -83,12 +90,18 @@ class MouseTab(QWidget):
         self._apply_timer.setInterval(80)
         self._apply_timer.timeout.connect(self._send_lighting)
 
+        self._hotplug_retry_timer = QTimer(self)
+        self._hotplug_retry_timer.setSingleShot(True)
+        self._hotplug_retry_timer.setInterval(250)
+        self._hotplug_retry_timer.timeout.connect(self._refresh_connections)
+
         self._battery_timer = QTimer(self)
         self._battery_timer.setInterval(1500)
         self._battery_timer.timeout.connect(self._poll_battery)
 
         self._build_ui()
         self._load_ui_from_state()
+        self._setup_udev_monitor()
         self.connect_mouse()
         self._battery_timer.start()
 
@@ -397,6 +410,11 @@ class MouseTab(QWidget):
         self._update_battery_note()
 
     def _update_battery_note(self) -> None:
+        if self._awaiting_post_charge_reading and self.device.conn_type == "receiver":
+            self.battery_note_lbl.setText(
+                "Cabo desligado — mexe no rato para atualizar a bateria via 2.4G."
+            )
+            return
         summary = format_battery_summary(
             "mouse", self.state.battery_pct, self.device.conn_type == "usb"
         )
@@ -443,6 +461,8 @@ class MouseTab(QWidget):
         if not self.device.is_connected:
             self.feedback_lbl.setText("Rato desligado — desempenho guardado localmente")
             return
+        prev_conn = self.device.conn_type
+        self._disable_hid_notifiers()
         try:
             self.device.set_performance(
                 dpi_stages=self.state.dpi_stages,
@@ -451,11 +471,17 @@ class MouseTab(QWidget):
                 lift_off=self.state.lift_off,
                 debounce=self.state.debounce,
             )
+            self._sync_hid_notifiers()
+            if self.device.conn_type != prev_conn:
+                self._on_connection_updated(prev_conn, force_ui=True)
             active_dpi = self.state.dpi_stages[self.state.active_dpi_stage][0]
             self.feedback_lbl.setText(
                 f"Desempenho aplicado ({active_dpi} DPI · {self.state.polling_rate} Hz) ✓"
             )
         except Exception as exc:
+            self._sync_hid_notifiers()
+            if not self.device.is_connected:
+                self._apply_disconnected_ui(f"Ligação perdida: {exc}", had_connection=True)
             self.feedback_lbl.setText(f"Erro ao aplicar desempenho: {exc}")
 
     def get_profile_dict(self) -> dict:
@@ -514,42 +540,214 @@ class MouseTab(QWidget):
         self.picker_btn.setEnabled(uses_color)
         self.color_note_lbl.setText("" if uses_color else "(não aplicável neste efeito)")
 
+    def _setup_udev_monitor(self) -> None:
+        """Escuta eventos udev (Netlink) para detetar cabo USB-C e dongle sem polling."""
+        if not hasattr(socket, "AF_NETLINK"):
+            return
+        try:
+            sock = socket.socket(
+                socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_KOBJECT_UEVENT
+            )
+            sock.setblocking(False)
+            sock.bind((0, 1 | 2))
+        except OSError:
+            return
+        self._udev_sock = sock
+        self._udev_notifier = QSocketNotifier(sock.fileno(), QSocketNotifier.Type.Read, self)
+        self._udev_notifier.activated.connect(self._on_udev_event)
+
+    def _close_udev_monitor(self) -> None:
+        if self._udev_notifier is not None:
+            self._udev_notifier.setEnabled(False)
+            self._udev_notifier.deleteLater()
+            self._udev_notifier = None
+        if self._udev_sock is not None:
+            try:
+                self._udev_sock.close()
+            except OSError:
+                pass
+            self._udev_sock = None
+
+    def _on_udev_event(self) -> None:
+        if self._udev_sock is None:
+            return
+        relevant = False
+        while True:
+            try:
+                pkt = self._udev_sock.recv(8192)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not pkt:
+                break
+            lower = pkt.lower()
+            if b"hidraw" in lower or b"093a" in lower:
+                relevant = True
+        if relevant:
+            self._refresh_connections()
+            # Segunda verificação curta caso o evento do kernel chegue antes da regra uaccess.
+            self._hotplug_retry_timer.start()
+
+    def _active_device_fds(self) -> set[int]:
+        fds: set[int] = set()
+        for attr in ("usb_fd", "receiver_fd", "fd"):
+            val = getattr(self.device, attr, None)
+            if isinstance(val, int) and val >= 0:
+                fds.add(val)
+        return fds
+
+    def _disable_hid_notifiers(self) -> None:
+        for notifier in self._hid_notifiers.values():
+            notifier.setEnabled(False)
+
+    def _clear_hid_notifiers(self) -> None:
+        for notifier in self._hid_notifiers.values():
+            notifier.setEnabled(False)
+            notifier.deleteLater()
+        self._hid_notifiers.clear()
+
+    def _sync_hid_notifiers(self) -> None:
+        wanted = self._active_device_fds()
+        for fd in list(self._hid_notifiers):
+            if fd not in wanted:
+                notifier = self._hid_notifiers.pop(fd)
+                notifier.setEnabled(False)
+                notifier.deleteLater()
+        for fd in wanted:
+            existing = self._hid_notifiers.get(fd)
+            if existing is not None:
+                existing.setEnabled(True)
+            else:
+                notifier = QSocketNotifier(fd, QSocketNotifier.Type.Read, self)
+                notifier.activated.connect(
+                    lambda *_args, watched_fd=fd: self._on_hid_notifier_activated(watched_fd)
+                )
+                self._hid_notifiers[fd] = notifier
+
+    def _on_hid_notifier_activated(self, fd: int) -> None:
+        notifier = self._hid_notifiers.get(fd)
+        if notifier is not None:
+            notifier.setEnabled(False)
+        self._poll_battery()
+        self._sync_hid_notifiers()
+
+    def _apply_disconnected_ui(self, reason: str, *, had_connection: bool) -> None:
+        self._clear_hid_notifiers()
+        self._awaiting_post_charge_reading = False
+        self.fx_card.setEnabled(False)
+        self.color_card.setEnabled(False)
+        self.perf_card.setEnabled(False)
+        self.power_btn.setEnabled(False)
+        self.status_lbl.setText(f"Desligado ({reason})" if reason else "Desligado")
+        self.status_lbl.setStyleSheet("color: #ff6b6b; font-size: 12px;")
+        self.charging_lbl.setText("")
+        if had_connection:
+            self.batteryUpdated.emit()
+
+    def _on_connection_updated(
+        self, prev_conn: str, *, path_hint: str = "", force_ui: bool = False
+    ) -> None:
+        cur_conn = self.device.conn_type
+        if cur_conn == "usb" and prev_conn != "usb":
+            self._awaiting_post_charge_reading = False
+            self._alerts.low_alerted = False
+            if self.state.battery_pct is not None:
+                record_battery("mouse", self.state.battery_pct, True)
+        elif prev_conn == "usb" and cur_conn == "receiver":
+            self._awaiting_post_charge_reading = True
+
+        if force_ui or cur_conn != prev_conn:
+            self.fx_card.setEnabled(True)
+            self.color_card.setEnabled(True)
+            self.perf_card.setEnabled(True)
+            self.power_btn.setEnabled(True)
+            path = getattr(self.device, "path", None) or path_hint
+            self.status_lbl.setText(f"Ligado via {self.device.connection_label} ({path})")
+            self.status_lbl.setStyleSheet("color: #4cd964; font-size: 12px;")
+            self._refresh_charging_label()
+            self._update_battery_note()
+            if not self._awaiting_post_charge_reading:
+                cfg = load_auto_config()
+                self.check_battery_saver(
+                    bool(cfg.get("battery_saver_enabled", False)),
+                    int(cfg.get("battery_saver_threshold", 20)),
+                    int(cfg.get("battery_saver_brightness_pct", 15)),
+                )
+            self.batteryUpdated.emit()
+
+    def _refresh_connections(self) -> None:
+        """Sincroniza USB-C e receiver 2.4G sem fechar o receiver já aberto."""
+        prev_connected = self.device.is_connected
+        prev_conn = self.device.conn_type if prev_connected else ""
+        prev_path = getattr(self.device, "path", None)
+        self._disable_hid_notifiers()
+
+        sync_fn = getattr(self.device, "sync_connections", None)
+        path_hint = ""
+        if callable(sync_fn):
+            sync_fn()
+            if not self.device.is_connected:
+                if prev_connected:
+                    self._apply_disconnected_ui(
+                        "Glorious Model I 2 Wireless não encontrado", had_connection=True
+                    )
+                else:
+                    self._clear_hid_notifiers()
+                return
+        else:
+            try:
+                path_hint = self.device.connect() or ""
+            except Exception as exc:
+                if prev_connected:
+                    self._apply_disconnected_ui(str(exc), had_connection=True)
+                else:
+                    self._clear_hid_notifiers()
+                return
+
+        self._sync_hid_notifiers()
+        changed = (
+            not prev_connected
+            or self.device.conn_type != prev_conn
+            or getattr(self.device, "path", None) != prev_path
+        )
+        if changed:
+            self._on_connection_updated(prev_conn, path_hint=path_hint, force_ui=True)
+            if prev_conn == "usb" and self.device.conn_type == "receiver":
+                self._poll_battery()
+
     def connect_mouse(self) -> None:
         self.feedback_lbl.setText("")
+        prev_connected = self.device.is_connected
+        prev_conn = self.device.conn_type if prev_connected else ""
+        self._clear_hid_notifiers()
         try:
             path = self.device.connect()
         except Exception as exc:
-            self.fx_card.setEnabled(False)
-            self.color_card.setEnabled(False)
-            self.perf_card.setEnabled(False)
-            self.power_btn.setEnabled(False)
-            self.status_lbl.setText(f"Desligado ({exc})")
-            self.status_lbl.setStyleSheet("color: #ff6b6b; font-size: 12px;")
-            self.charging_lbl.setText("")
+            self._apply_disconnected_ui(str(exc), had_connection=prev_connected)
             return
 
-        self.fx_card.setEnabled(True)
-        self.color_card.setEnabled(True)
-        self.perf_card.setEnabled(True)
-        self.power_btn.setEnabled(True)
-        self.status_lbl.setText(f"Ligado via {self.device.connection_label} ({path})")
-        self.status_lbl.setStyleSheet("color: #4cd964; font-size: 12px;")
-        self._refresh_charging_label()
-        self._update_battery_note()
-        cfg = load_auto_config()
-        self.check_battery_saver(
-            bool(cfg.get("battery_saver_enabled", False)),
-            int(cfg.get("battery_saver_threshold", 20)),
-            int(cfg.get("battery_saver_brightness_pct", 15)),
-        )
+        self._sync_hid_notifiers()
+        # No arranque inicial (prev_connected == False) não forçamos prev_conn="usb"
+        effective_prev = prev_conn if prev_connected else self.device.conn_type
+        if not prev_connected and self.device.conn_type == "usb":
+            # Arranque já com o cabo USB-C ligado: regista estado de carga se houver % conhecida.
+            effective_prev = ""
+        self._on_connection_updated(effective_prev, path_hint=path, force_ui=True)
 
     def _refresh_charging_label(self) -> None:
+        if not self.device.is_connected:
+            self.charging_lbl.setText("")
+            return
         if self.device.conn_type == "usb":
             self.charging_lbl.setText("⚡ A carregar por USB-C")
             self.charging_lbl.setStyleSheet("color: #ffd60a; font-size: 12px;")
         elif self._saver_active:
             self.charging_lbl.setText("Sem fios (2.4G) · Poupança RGB")
             self.charging_lbl.setStyleSheet("color: #ffd60a; font-size: 12px;")
+        elif self._awaiting_post_charge_reading:
+            self.charging_lbl.setText("Sem fios (2.4G) · A aguardar leitura…")
+            self.charging_lbl.setStyleSheet("color: #9aa3b2; font-size: 12px;")
         else:
             self.charging_lbl.setText("Sem fios (2.4G)")
             self.charging_lbl.setStyleSheet("color: #9aa3b2; font-size: 12px;")
@@ -616,41 +814,69 @@ class MouseTab(QWidget):
             )
             self._load_ui_from_state()
 
+    def _process_battery_pct(self, pct: int) -> None:
+        was_awaiting = self._awaiting_post_charge_reading
+        self._awaiting_post_charge_reading = False
+        now = time.time()
+        prev_pct = self.state.battery_pct
+        pct_changed = pct != prev_pct
+        ts_stale = (
+            self.state.battery_ts is None
+            or (now - self.state.battery_ts) >= BATTERY_TS_REFRESH_SEC
+            or not os.path.exists(MOUSE_STATE_PATH)
+        )
+        self.state.battery_pct = pct
+        if pct_changed or ts_stale or was_awaiting:
+            self.state.battery_ts = round(now, 1)
+            self._persist_state()
+        recorded = record_battery("mouse", pct, self.device.conn_type == "usb")
+        if pct_changed or recorded or was_awaiting:
+            self._render_battery(pct)
+            self._refresh_charging_label()
+            self._update_battery_note()
+            self.batteryUpdated.emit()
+        self._check_low_battery_alert(pct)
+        cfg = load_auto_config()
+        self.check_battery_saver(
+            bool(cfg.get("battery_saver_enabled", False)),
+            int(cfg.get("battery_saver_threshold", 20)),
+            int(cfg.get("battery_saver_brightness_pct", 15)),
+        )
+
     def _poll_battery(self) -> None:
         self._sync_external_state()
         if not self.device.is_connected:
             self._reconnect_ticks += 1
-            if self._reconnect_ticks >= 10:
+            retry_every = 4 if self._udev_notifier is not None else 2
+            if self._reconnect_ticks >= retry_every:
                 self._reconnect_ticks = 0
-                self.connect_mouse()
+                self._refresh_connections()
             return
         self._reconnect_ticks = 0
+
+        if self._udev_notifier is None and self.device.conn_type == "receiver":
+            self._fallback_sync_ticks += 1
+            if self._fallback_sync_ticks >= 2:
+                self._fallback_sync_ticks = 0
+                self._refresh_connections()
+
+        prev_conn = self.device.conn_type
+        prev_path = getattr(self.device, "path", None)
+        self._disable_hid_notifiers()
         pct = self.device.poll_battery_frame()
+        self._sync_hid_notifiers()
+
+        if not self.device.is_connected:
+            # Perdeu o descritor ativo (ex.: cabo USB-C desligado sem receiver pré-aberto):
+            # tenta comutar imediatamente para o dongle 2.4G sem esperar vários segundos.
+            self._refresh_connections()
+            return
+
+        if self.device.conn_type != prev_conn or getattr(self.device, "path", None) != prev_path:
+            self._on_connection_updated(prev_conn, force_ui=True)
+
         if pct is not None:
-            now = time.time()
-            prev_pct = self.state.battery_pct
-            pct_changed = pct != prev_pct
-            ts_stale = (
-                self.state.battery_ts is None
-                or (now - self.state.battery_ts) >= BATTERY_TS_REFRESH_SEC
-                or not os.path.exists(MOUSE_STATE_PATH)
-            )
-            self.state.battery_pct = pct
-            if pct_changed or ts_stale:
-                self.state.battery_ts = round(now, 1)
-                self._persist_state()
-            recorded = record_battery("mouse", pct, self.device.conn_type == "usb")
-            if pct_changed or recorded:
-                self._render_battery(pct)
-                self._update_battery_note()
-                self.batteryUpdated.emit()
-            self._check_low_battery_alert(pct)
-            cfg = load_auto_config()
-            self.check_battery_saver(
-                bool(cfg.get("battery_saver_enabled", False)),
-                int(cfg.get("battery_saver_threshold", 20)),
-                int(cfg.get("battery_saver_brightness_pct", 15)),
-            )
+            self._process_battery_pct(pct)
 
     def _check_low_battery_alert(self, pct: int) -> None:
         event = self._alerts.update(
@@ -662,6 +888,8 @@ class MouseTab(QWidget):
         self._persist_state()
         if not self.device.is_connected:
             return
+        prev_conn = self.device.conn_type
+        self._disable_hid_notifiers()
         try:
             self.device.set_lighting(
                 effect_id=self.state.effect,
@@ -669,13 +897,13 @@ class MouseTab(QWidget):
                 speed_pct=self.state.speed,
                 rgb=self.state.color,
             )
+            self._sync_hid_notifiers()
+            if self.device.conn_type != prev_conn:
+                self._on_connection_updated(prev_conn, force_ui=True)
             self.feedback_lbl.setText("Aplicado ao rato ✓")
         except Exception as exc:
-            self.fx_card.setEnabled(False)
-            self.color_card.setEnabled(False)
-            self.power_btn.setEnabled(False)
-            self.status_lbl.setText(f"Ligação perdida: {exc}")
-            self.status_lbl.setStyleSheet("color: #ff6b6b; font-size: 12px;")
+            self._sync_hid_notifiers()
+            self._apply_disconnected_ui(f"Ligação perdida: {exc}", had_connection=True)
 
     def _on_power_toggled(self, checked: bool) -> None:
         self._update_power_button(checked)
@@ -759,4 +987,7 @@ class MouseTab(QWidget):
 
     def close_device(self) -> None:
         self._battery_timer.stop()
+        self._hotplug_retry_timer.stop()
+        self._close_udev_monitor()
+        self._clear_hid_notifiers()
         self.device.close()

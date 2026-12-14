@@ -64,25 +64,40 @@ def _scale_0_100(v: float, zero_is_off: bool) -> int:
     return 1
 
 
+def find_glorious_hidraw_paths() -> dict[str, str]:
+    """Procura os /dev/hidraw* do Model I 2 Wireless ("usb" e/ou "receiver")."""
+    found: dict[str, str] = {}
+    targets = {
+        f":{VENDOR_ID:08X}:{PID_USB:08X}": "usb",
+        f":{VENDOR_ID:08X}:{PID_RECEIVER:08X}": "receiver",
+    }
+    for sys_path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        uevent_path = os.path.join(sys_path, "device", "uevent")
+        desc_path = os.path.join(sys_path, "device", "report_descriptor")
+        try:
+            with open(uevent_path, "r", encoding="utf-8", errors="ignore") as f:
+                uevent = f.read().upper()
+            conn_type = next((ct for hid_id, ct in targets.items() if hid_id in uevent), None)
+            if conn_type is None or conn_type in found:
+                continue
+            with open(desc_path, "rb") as f:
+                desc = f.read(16)
+            if desc.startswith(USAGE_PAGE_PREFIX):
+                found[conn_type] = f"/dev/{os.path.basename(sys_path)}"
+                if len(found) == len(targets):
+                    break
+        except OSError:
+            continue
+    return found
+
+
 def find_glorious_hidraw() -> tuple[str, str] | None:
     """Procura o /dev/hidraw* do Model I 2 Wireless. Prefere USB-C se ligado."""
-    candidates = [(PID_USB, "usb"), (PID_RECEIVER, "receiver")]
-    for pid, conn_type in candidates:
-        target_hid_id = f":{VENDOR_ID:08X}:{pid:08X}"
-        for sys_path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
-            uevent_path = os.path.join(sys_path, "device", "uevent")
-            desc_path = os.path.join(sys_path, "device", "report_descriptor")
-            try:
-                with open(uevent_path, "r", encoding="utf-8", errors="ignore") as f:
-                    uevent = f.read()
-                if target_hid_id not in uevent.upper():
-                    continue
-                with open(desc_path, "rb") as f:
-                    desc = f.read(16)
-                if desc.startswith(USAGE_PAGE_PREFIX):
-                    return f"/dev/{os.path.basename(sys_path)}", conn_type
-            except OSError:
-                continue
+    found = find_glorious_hidraw_paths()
+    if "usb" in found:
+        return found["usb"], "usb"
+    if "receiver" in found:
+        return found["receiver"], "receiver"
     return None
 
 
@@ -282,13 +297,44 @@ def build_performance_reports(
     return out
 
 
+def _fd_is_healthy(fd: int) -> bool:
+    """Verifica sem consumir dados se um descritor hidraw continua válido."""
+    try:
+        poller = select.poll()
+        poller.register(fd, 0)
+        for _fd, revents in poller.poll(0):
+            if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                return False
+        return True
+    except OSError:
+        return False
+
+
 class GloriousMouseDevice:
-    """Cliente HID para o Glorious Model I 2 Wireless (2.4G ou USB-C)."""
+    """Cliente HID para o Glorious Model I 2 Wireless (2.4G ou USB-C).
+
+    Quando o cabo USB-C e o dongle 2.4G estão ambos ligados ao PC, mantém o descritor
+    do receiver 2.4G aberto em paralelo: os comandos usam USB-C (`conn_type == "usb"`),
+    mas assim que o cabo é desligado o primeiro frame passivo `0x06 0xFB <pct>` emitido
+    pelo rato em 2.4G já tem o `/dev/hidraw` do dongle aberto à espera no kernel.
+    """
 
     def __init__(self) -> None:
         self.fd: int | None = None
         self.path: str | None = None
         self.conn_type: str = ""  # "usb" ou "receiver"
+        self._usb_fd: int | None = None
+        self._usb_path: str | None = None
+        self._receiver_fd: int | None = None
+        self._receiver_path: str | None = None
+
+    @property
+    def usb_fd(self) -> int | None:
+        return self._usb_fd
+
+    @property
+    def receiver_fd(self) -> int | None:
+        return self._receiver_fd
 
     @property
     def is_connected(self) -> bool:
@@ -302,28 +348,123 @@ class GloriousMouseDevice:
             return "2.4G Wireless"
         return "Desligado"
 
-    def connect(self) -> str:
-        self.close()
-        found = find_glorious_hidraw()
-        if not found:
-            raise FileNotFoundError(
-                "Glorious Model I 2 Wireless não encontrado (nem dongle nem cabo)."
-            )
-        path, conn_type = found
-        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
-        self.path = path
-        self.conn_type = conn_type
-        return path
-
-    def close(self) -> None:
-        if self.fd is not None:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
+    def _sync_active(self) -> None:
+        if self._usb_fd is not None:
+            self.fd = self._usb_fd
+            self.path = self._usb_path
+            self.conn_type = "usb"
+        elif self._receiver_fd is not None:
+            self.fd = self._receiver_fd
+            self.path = self._receiver_path
+            self.conn_type = "receiver"
+        else:
             self.fd = None
             self.path = None
             self.conn_type = ""
+
+    def _close_usb(self) -> None:
+        if self._usb_fd is not None:
+            try:
+                os.close(self._usb_fd)
+            except OSError:
+                pass
+            self._usb_fd = None
+            self._usb_path = None
+
+    def _close_receiver(self) -> None:
+        if self._receiver_fd is not None:
+            try:
+                os.close(self._receiver_fd)
+            except OSError:
+                pass
+            self._receiver_fd = None
+            self._receiver_path = None
+
+    def sync_connections(self) -> bool:
+        """Atualiza ligações USB-C e receiver 2.4G preservando descritores já abertos.
+
+        Devolve True se o estado de ligação mudou (tipo, caminho ou descritores).
+        """
+        paths = find_glorious_hidraw_paths()
+        with hid_lock("mouse"):
+            before = (self.conn_type, self.path, self._usb_fd, self._receiver_fd)
+
+            usb_target = paths.get("usb")
+            if self._usb_fd is not None and (
+                usb_target != self._usb_path or not _fd_is_healthy(self._usb_fd)
+            ):
+                self._close_usb()
+            if self._usb_fd is None and usb_target is not None:
+                try:
+                    self._usb_fd = os.open(usb_target, os.O_RDWR | os.O_NONBLOCK)
+                    self._usb_path = usb_target
+                except OSError:
+                    self._usb_fd = None
+                    self._usb_path = None
+
+            rec_target = paths.get("receiver")
+            if self._receiver_fd is not None and (
+                rec_target != self._receiver_path or not _fd_is_healthy(self._receiver_fd)
+            ):
+                self._close_receiver()
+            if self._receiver_fd is None and rec_target is not None:
+                try:
+                    self._receiver_fd = os.open(rec_target, os.O_RDWR | os.O_NONBLOCK)
+                    self._receiver_path = rec_target
+                except OSError:
+                    self._receiver_fd = None
+                    self._receiver_path = None
+
+            self._sync_active()
+            after = (self.conn_type, self.path, self._usb_fd, self._receiver_fd)
+            return after != before
+
+    def connect(self) -> str:
+        self.close()
+        self.sync_connections()
+        if self.fd is None or self.path is None:
+            raise FileNotFoundError(
+                "Glorious Model I 2 Wireless não encontrado (nem dongle nem cabo)."
+            )
+        return self.path
+
+    def close(self) -> None:
+        with hid_lock("mouse"):
+            fd_to_close = self.fd
+            usb_fd = self._usb_fd
+            rec_fd = self._receiver_fd
+            self._close_usb()
+            self._close_receiver()
+            if fd_to_close is not None and fd_to_close not in (usb_fd, rec_fd):
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
+            self.fd = None
+            self.path = None
+            self.conn_type = ""
+
+    def _send_lighting_locked(
+        self,
+        effect_id: int,
+        brightness_pct: int,
+        speed_pct: int,
+        rgb: tuple[int, int, int],
+    ) -> None:
+        assert self.fd is not None
+        reports = build_lighting_reports(
+            effect_id=effect_id,
+            brightness_pct=brightness_pct,
+            speed_pct=speed_pct,
+            rgb=rgb,
+            conn=self.conn_type,
+        )
+        pacing = 0.10 if self.conn_type == "usb" else 0.08
+        req = _hidiocsfeature(64)
+        for idx, rpt in enumerate(reports):
+            fcntl.ioctl(self.fd, req, bytearray(rpt))
+            if idx < len(reports) - 1:
+                time.sleep(pacing)
 
     def set_lighting(
         self,
@@ -335,23 +476,42 @@ class GloriousMouseDevice:
         with hid_lock("mouse"):
             if self.fd is None:
                 raise ConnectionError("Rato não ligado.")
-            reports = build_lighting_reports(
-                effect_id=effect_id,
-                brightness_pct=brightness_pct,
-                speed_pct=speed_pct,
-                rgb=rgb,
-                conn=self.conn_type,
-            )
-            pacing = 0.10 if self.conn_type == "usb" else 0.08
-            req = _hidiocsfeature(64)
             try:
-                for idx, rpt in enumerate(reports):
-                    fcntl.ioctl(self.fd, req, bytearray(rpt))
-                    if idx < len(reports) - 1:
-                        time.sleep(pacing)
+                self._send_lighting_locked(effect_id, brightness_pct, speed_pct, rgb)
             except OSError as exc:
+                if self.conn_type == "usb" and self._receiver_fd is not None:
+                    self._close_usb()
+                    self._sync_active()
+                    try:
+                        self._send_lighting_locked(effect_id, brightness_pct, speed_pct, rgb)
+                        return
+                    except OSError as retry_exc:
+                        exc = retry_exc
                 self.close()
                 raise ConnectionError(f"Erro HID ao configurar rato: {exc}") from exc
+
+    def _send_performance_locked(
+        self,
+        dpi_stages: list[tuple[int, tuple[int, int, int]]],
+        active_stage: int,
+        polling_rate: int,
+        lift_off: int,
+        debounce: int,
+    ) -> None:
+        assert self.fd is not None
+        reports = build_performance_reports(
+            dpi_stages=dpi_stages,
+            active_stage=active_stage,
+            polling_rate=polling_rate,
+            conn=self.conn_type,
+            lift_off=lift_off,
+            debounce=debounce,
+        )
+        req = _hidiocsfeature(64)
+        for idx, rpt in enumerate(reports):
+            fcntl.ioctl(self.fd, req, bytearray(rpt))
+            if idx < len(reports) - 1:
+                time.sleep(0.15)
 
     def set_performance(
         self,
@@ -364,42 +524,65 @@ class GloriousMouseDevice:
         with hid_lock("mouse"):
             if self.fd is None:
                 raise ConnectionError("Rato não ligado.")
-            reports = build_performance_reports(
-                dpi_stages=dpi_stages,
-                active_stage=active_stage,
-                polling_rate=polling_rate,
-                conn=self.conn_type,
-                lift_off=lift_off,
-                debounce=debounce,
-            )
-            req = _hidiocsfeature(64)
             try:
-                for idx, rpt in enumerate(reports):
-                    fcntl.ioctl(self.fd, req, bytearray(rpt))
-                    if idx < len(reports) - 1:
-                        time.sleep(0.15)
+                self._send_performance_locked(
+                    dpi_stages, active_stage, polling_rate, lift_off, debounce
+                )
             except OSError as exc:
+                if self.conn_type == "usb" and self._receiver_fd is not None:
+                    self._close_usb()
+                    self._sync_active()
+                    try:
+                        self._send_performance_locked(
+                            dpi_stages, active_stage, polling_rate, lift_off, debounce
+                        )
+                        return
+                    except OSError as retry_exc:
+                        exc = retry_exc
                 self.close()
                 raise ConnectionError(f"Erro HID ao configurar desempenho do rato: {exc}") from exc
+
+    def _drain_fd(self, fd: int, *, is_usb: bool) -> int | None:
+        latest_pct: int | None = None
+        try:
+            while True:
+                ready, _, _ = select.select([fd], [], [], 0.0)
+                if not ready:
+                    break
+                data = os.read(fd, 64)
+                if not data:
+                    raise OSError("EOF hidraw")
+                if len(data) >= 3 and data[0] == 0x06 and data[1] == 0xFB:
+                    pct = data[2]
+                    if 0 <= pct <= 100:
+                        latest_pct = pct
+        except BlockingIOError:
+            pass
+        except OSError:
+            if is_usb:
+                self._close_usb()
+                self._sync_active()
+            elif self._receiver_fd == fd:
+                self._close_receiver()
+                self._sync_active()
+            else:
+                self.close()
+        return latest_pct
 
     def poll_battery_frame(self) -> int | None:
         """Lê frames pendentes sem bloquear e devolve a % de bateria se recebida."""
         with hid_lock("mouse"):
-            if self.fd is None:
-                return None
             latest_pct: int | None = None
-            try:
-                while True:
-                    ready, _, _ = select.select([self.fd], [], [], 0.0)
-                    if not ready:
-                        break
-                    data = os.read(self.fd, 64)
-                    if len(data) >= 3 and data[0] == 0x06 and data[1] == 0xFB:
-                        pct = data[2]
-                        if 0 <= pct <= 100:
-                            latest_pct = pct
-            except BlockingIOError:
-                pass
-            except OSError:
-                self.close()
+            if self._usb_fd is not None:
+                pct = self._drain_fd(self._usb_fd, is_usb=True)
+                if pct is not None:
+                    latest_pct = pct
+            if self._receiver_fd is not None:
+                pct = self._drain_fd(self._receiver_fd, is_usb=False)
+                if pct is not None:
+                    latest_pct = pct
+            elif self.fd is not None and self._usb_fd is None:
+                pct = self._drain_fd(self.fd, is_usb=False)
+                if pct is not None:
+                    latest_pct = pct
             return latest_pct

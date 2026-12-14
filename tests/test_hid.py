@@ -6,9 +6,17 @@ import threading
 import time
 import unittest
 
+from unittest import mock
+
+import glorious_hid
 import shared_utils
 import via_hid
-from glorious_hid import MouseState, build_lighting_reports, build_performance_reports
+from glorious_hid import (
+    GloriousMouseDevice,
+    MouseState,
+    build_lighting_reports,
+    build_performance_reports,
+)
 from shared_utils import hid_lock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -157,6 +165,60 @@ class MouseReportsTest(unittest.TestCase):
         loaded = MouseState.from_dict(state.to_dict())
         self.assertEqual((loaded.effect, loaded.last_active_effect, loaded.battery_ts), (0, 6, 123.5))
         self.assertIsNone(MouseState.from_dict({"battery_ts": "x"}).battery_ts)
+
+
+class GloriousDualConnectionTest(unittest.TestCase):
+    def test_keeps_receiver_open_while_cabled_and_reads_first_frame_on_unplug(self):
+        rec_local, rec_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        usb_local, usb_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(rec_local.close)
+        self.addCleanup(rec_peer.close)
+        self.addCleanup(usb_local.close)
+        self.addCleanup(usb_peer.close)
+        rec_local.setblocking(False)
+        usb_local.setblocking(False)
+
+        available: dict[str, str] = {"receiver": "/dev/fake-rec"}
+        fd_sources = {
+            "/dev/fake-rec": rec_local.fileno(),
+            "/dev/fake-usb": usb_local.fileno(),
+        }
+
+        real_open = os.open
+
+        def fake_open(path: str, *args) -> int:
+            if path not in fd_sources:
+                return real_open(path, *args)
+            fd = os.dup(fd_sources[path])
+            os.set_blocking(fd, False)
+            return fd
+
+        dev = GloriousMouseDevice()
+        self.addCleanup(dev.close)
+        with mock.patch.object(glorious_hid, "find_glorious_hidraw_paths", lambda: dict(available)), \
+             mock.patch.object(glorious_hid.os, "open", fake_open):
+            dev.connect()
+            self.assertEqual(dev.conn_type, "receiver")
+            initial_rec_fd = dev.receiver_fd
+            self.assertIsNotNone(initial_rec_fd)
+
+            # Ligar o cabo USB-C não fecha o descritor do receiver 2.4G
+            available["usb"] = "/dev/fake-usb"
+            self.assertTrue(dev.sync_connections())
+            self.assertEqual(dev.conn_type, "usb")
+            self.assertEqual(dev.fd, dev.usb_fd)
+            self.assertEqual(dev.receiver_fd, initial_rec_fd)
+
+            # Desligar o cabo + frame imediato de bateria emitido no receiver 2.4G
+            available.pop("usb")
+            usb_peer.close()
+            rec_peer.send(bytes([0x06, 0xFB, 96, 1, 0, 0, 0, 0]))
+
+            pct = dev.poll_battery_frame()
+            self.assertEqual(pct, 96)
+            self.assertEqual(dev.conn_type, "receiver")
+            self.assertIsNone(dev.usb_fd)
+            self.assertEqual(dev.fd, initial_rec_fd)
 
 
 if __name__ == "__main__":

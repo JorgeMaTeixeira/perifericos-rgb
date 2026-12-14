@@ -1,6 +1,7 @@
 """Testes da interface com dispositivos falsos (Qt em modo offscreen)."""
 
 import os
+import socket
 import time
 import types
 import unittest
@@ -13,6 +14,8 @@ except ImportError:  # pragma: no cover
 
 import app as appmod
 import automation
+import battery_log
+import glorious_hid
 import headphones_tab
 import mouse_tab
 from battery_logic import BatteryAlerts
@@ -142,6 +145,7 @@ def isolate_gui(case: unittest.TestCase) -> None:
     patch(case, mouse_tab, "MOUSE_STATE_PATH", os.path.join(tmp, "mouse_state.json"))
     patch(case, appmod, "KeychronRGBDevice", SlowKeyboard)
     patch(case, mouse_tab, "GloriousMouseDevice", AbsentMouse)
+    patch(case, mouse_tab.MouseTab, "_setup_udev_monitor", lambda self: None)
     patch(case, appmod, "is_service_active", lambda: False)
     patch(case, appmod, "set_service_enabled", lambda enabled: (True, ""))
     patch(case, appmod.KeychronRGBWindow, "_monitor_kb_activity", lambda self: None)
@@ -232,6 +236,80 @@ class MouseAlertTest(unittest.TestCase):
         ConnectedMouse.next_pct = 81
         tab._poll_battery()
         self.assertNotEqual(os.stat(mouse_tab.MOUSE_STATE_PATH).st_mtime_ns, state_mtime)
+
+
+class MouseCableTransitionTest(unittest.TestCase):
+    def test_unplugging_cable_updates_status_and_battery_immediately_without_timer(self):
+        qt_app()
+        isolate_gui(self)
+
+        rec_local, rec_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        usb_local, usb_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(rec_local.close)
+        self.addCleanup(rec_peer.close)
+        self.addCleanup(usb_local.close)
+        self.addCleanup(usb_peer.close)
+
+        available: dict[str, str] = {"receiver": "/dev/fake-rec"}
+        fd_sources = {
+            "/dev/fake-rec": rec_local.fileno(),
+            "/dev/fake-usb": usb_local.fileno(),
+        }
+
+        real_open = os.open
+
+        def fake_open(path: str, *args) -> int:
+            if path not in fd_sources:
+                return real_open(path, *args)
+            fd = os.dup(fd_sources[path])
+            os.set_blocking(fd, False)
+            return fd
+
+        patch(self, mouse_tab, "GloriousMouseDevice", glorious_hid.GloriousMouseDevice)
+        patch(self, glorious_hid, "find_glorious_hidraw_paths", lambda: dict(available))
+        patch(self, glorious_hid.os, "open", fake_open)
+
+        tab = mouse_tab.MouseTab()
+        # Paramos o QTimer periódico: toda a reação tem de vir de QSocketNotifier / hotplug.
+        tab._battery_timer.stop()
+        self.addCleanup(tab.close_device)
+
+        updates: list[tuple[int | None, str]] = []
+        tab.batteryUpdated.connect(
+            lambda: updates.append((tab.state.battery_pct, tab.device.conn_type))
+        )
+
+        # 1. Leitura passiva inicial em 2.4G (39%)
+        rec_peer.send(bytes([0x06, 0xFB, 39, 0, 0, 0, 0, 0]))
+        self.assertTrue(pump(lambda: tab.state.battery_pct == 39))
+        self.assertEqual(tab.battery_pct_lbl.text(), "39%")
+        self.assertEqual(tab.charging_lbl.text(), "Sem fios (2.4G)")
+
+        # 2. Ligar o cabo USB-C: entra logo em modo de carga e regista charging=True no histórico
+        available["usb"] = "/dev/fake-usb"
+        tab._refresh_connections()
+        self.assertEqual(tab.device.conn_type, "usb")
+        self.assertIn("A carregar", tab.charging_lbl.text())
+        hist = battery_log.get_device_history("mouse")
+        self.assertTrue(hist["samples"][-1]["charging"])
+
+        # 3. Desligar o cabo USB-C: QSocketNotifier deteta o fecho sem depender do timer de 1,5 s
+        available.pop("usb")
+        usb_peer.close()
+        self.assertTrue(pump(lambda: tab.device.conn_type == "receiver"))
+        self.assertIn("A aguardar leitura", tab.charging_lbl.text())
+
+        # 4. Primeiro frame 2.4G após desligar o cabo: atualiza a % no próprio instante
+        rec_peer.send(bytes([0x06, 0xFB, 95, 1, 0, 0, 0, 0]))
+        self.assertTrue(pump(lambda: tab.state.battery_pct == 95))
+        self.assertEqual(tab.battery_pct_lbl.text(), "95%")
+        self.assertEqual(tab.charging_lbl.text(), "Sem fios (2.4G)")
+        self.assertEqual(glorious_hid.load_mouse_state().battery_pct, 95)
+
+        hist = battery_log.get_device_history("mouse")
+        self.assertEqual(hist["samples"][-1]["pct"], 95)
+        self.assertFalse(hist["samples"][-1]["charging"])
+        self.assertIn((95, "receiver"), updates)
 
 
 class HeadphonesTabTest(unittest.TestCase):

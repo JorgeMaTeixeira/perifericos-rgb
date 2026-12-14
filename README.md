@@ -3,7 +3,7 @@
 Aplicação desktop nativa em tema escuro (**PySide6**) para controlar a iluminação RGB, bateria e automação de periféricos em Linux sem depender de browsers WebHID nem de software Windows:
 
 - **Keychron V6 Max (VIA v12):** controlo de efeitos, brilho, velocidade, cor, perfis rápidos, gravação na EEPROM e ligação automática via **2.4G (`Keychron Link`)** ou **USB-C**.
-- **Glorious Model I 2 Wireless:** leitura passiva da percentagem de bateria, estado de carregamento e controlo de efeitos RGB, brilho, velocidade e cor via **2.4G** ou **USB-C**.
+- **Glorious Model I 2 Wireless:** leitura passiva da percentagem de bateria, deteção imediata de ligação/desligamento do cabo USB-C (via Netlink `udev` e `QSocketNotifier`, mantendo o *receiver* 2.4G aberto para captar o primeiro pacote pós-carga) e controlo de efeitos RGB, brilho, velocidade, DPI/polling e cor via **2.4G** ou **USB-C**.
 - **REDMI Headphones Neo (Bluetooth RFCOMM + PipeWire):** controlo de **ANC** (Desligado / Cancelamento de Ruído / Transparência), **Equalizador (EQ)**, **Perfis Rápidos**, **Ligação Dupla (Dual-Device)**, leitura/histórico de bateria, atalho na bandeja (*system tray*) e troca de codec/perfil **PipeWire** (`A2DP SBC / SBC-XQ` ↔ `HFP mSBC`).
 - **Automação Silenciosa (`systemd --user`):** cálculo solar offline (nascer/pôr do sol) e deteção de bloqueio de ecrã GNOME via D-Bus para ligar/desligar as luzes automaticamente.
 
@@ -77,7 +77,7 @@ O serviço `keychron-rgb-auto.service` (`automation.py --daemon`) aplica, por es
 
 Notas de comportamento:
 
-- **Rato em 2.4G:** o rato repõe sozinho a iluminação quando acorda. O serviço só reenvia um comando quando este foi enviado com o rato parado (pode não ter chegado), ao primeiro movimento seguinte.
+- **Rato em 2.4G / USB-C:** o rato repõe sozinho a iluminação quando acorda. O serviço só reenvia um comando quando este foi enviado com o rato parado (pode não ter chegado), ao primeiro movimento seguinte. Na app, o descritor do *receiver* 2.4G permanece aberto mesmo durante o carregamento por USB-C, permitindo reagir de imediato ao desligar do cabo e captar a primeira leitura de bateria em 2.4G sem janela cega.
 - **Teclado em 2.4G:** com o teclado a dormir os comandos dão *timeout*; o serviço volta a tentar quando deteta uma tecla.
 - **Bateria:** no separador Automação definem-se o limite do aviso de bateria fraca e a poupança RGB (limite e brilho máximo). A bateria é lida pela app; o serviço usa essas leituras e ignora as que tenham mais de 6 horas.
 
