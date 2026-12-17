@@ -127,6 +127,9 @@ class FakeWebcam:
             anker_uvc.VideoMode(1920, 1080, "MJPG", 30),
             anker_uvc.VideoMode(1280, 720, "MJPG", 30),
             anker_uvc.VideoMode(1920, 1080, "H264", 60),
+            anker_uvc.VideoMode(1280, 720, "H264", 60),
+            anker_uvc.VideoMode(2560, 1440, "H264", 30),
+            anker_uvc.VideoMode(640, 480, "YUYV", 30),
         ]
         self.current_video_mode = anker_uvc.VideoMode(1280, 720, "MJPG", 30)
         self.busy_on_video_mode = False
@@ -729,7 +732,9 @@ class WebcamTabTest(unittest.TestCase):
 
     def test_resolution_combo_changes_mode_and_reverts_on_ebusy(self):
         tab = self._make_tab(FakeWebcam)
-        self.assertEqual(tab.resolution_combo.count(), 4)
+        self.assertEqual(tab.resolution_combo.count(), 5)
+        self.assertEqual(tab._find_video_mode_index(anker_uvc.VideoMode(640, 480, "YUYV", 30)), -1)
+        self.assertEqual(tab._find_video_mode_index(anker_uvc.VideoMode(2560, 1440, "H264", 30)), -1)
         self.assertEqual(
             tab.resolution_combo.currentData(),
             anker_uvc.VideoMode(1280, 720, "MJPG", 30),

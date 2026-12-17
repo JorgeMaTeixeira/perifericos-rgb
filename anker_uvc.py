@@ -75,7 +75,7 @@ V4L2_FRMIVAL_TYPE_DISCRETE = 1
 _FORMAT_PRIORITY: dict[str, int] = {"MJPG": 0, "H264": 1, "YUYV": 2}
 _RESOLUTION_TAGS: dict[tuple[int, int], str] = {
     (2560, 1440): "2K",
-    (1920, 1080): "1080p",
+    (1920, 1080): "Full HD",
     (1280, 720): "720p",
 }
 
@@ -457,6 +457,27 @@ def format_video_mode_label(mode: VideoMode) -> str:
     if mode.fps > 0:
         return f"{res} · {mode.pixelformat} · {mode.fps} fps"
     return f"{res} · {mode.pixelformat}"
+
+
+def filter_primary_video_modes(modes: list[VideoMode]) -> list[VideoMode]:
+    """Filtra para os modos principais (≥ 720p em MJPG ou H264 a 60 fps), ordenados do melhor para o menor."""
+    primary = [
+        m
+        for m in modes
+        if m.width >= 1280
+        and m.height >= 720
+        and (m.pixelformat == "MJPG" or (m.pixelformat == "H264" and m.fps >= 60))
+    ]
+    if not primary:
+        return list(modes)
+    primary.sort(
+        key=lambda m: (
+            -(m.width * m.height),
+            -m.fps,
+            _FORMAT_PRIORITY.get(m.pixelformat, 99),
+        )
+    )
+    return primary
 
 
 def _read_sysfs_usb_ids(sys_video_dir: str) -> tuple[str, str] | None:

@@ -51,6 +51,7 @@ from anker_uvc import (
     V4L2ControlInfo,
     VideoMode,
     WebcamState,
+    filter_primary_video_modes,
     format_v4l2_value,
     format_video_mode_label,
     load_webcam_state,
@@ -394,10 +395,11 @@ class WebcamTab(QWidget):
     def _sync_video_modes(
         self, modes: list[VideoMode], current: VideoMode | None
     ) -> None:
+        visible_modes = filter_primary_video_modes(modes)
         self._syncing = True
         try:
             self.resolution_combo.clear()
-            for mode in modes:
+            for mode in visible_modes:
                 self.resolution_combo.addItem(format_video_mode_label(mode), mode)
             if current is not None and self._find_video_mode_index(current) < 0:
                 self.resolution_combo.addItem(format_video_mode_label(current), current)

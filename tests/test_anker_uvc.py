@@ -104,12 +104,46 @@ class PayloadCodecTest(unittest.TestCase):
         )
         self.assertEqual(
             anker_uvc.format_video_mode_label(anker_uvc.VideoMode(1920, 1080, "H264", 60)),
-            "1920×1080 (1080p) · H264 · 60 fps",
+            "1920×1080 (Full HD) · H264 · 60 fps",
         )
         self.assertEqual(
             anker_uvc.format_video_mode_label(anker_uvc.VideoMode(640, 480, "YUYV", 0)),
             "640×480 · YUYV",
         )
+
+    def test_filter_primary_video_modes_keeps_3_mjpg_and_2_60fps_h264(self):
+        all_modes = [
+            anker_uvc.VideoMode(2560, 1440, "MJPG", 30),
+            anker_uvc.VideoMode(1920, 1080, "MJPG", 30),
+            anker_uvc.VideoMode(1280, 720, "MJPG", 30),
+            anker_uvc.VideoMode(640, 480, "MJPG", 30),
+            anker_uvc.VideoMode(640, 360, "MJPG", 30),
+            anker_uvc.VideoMode(320, 240, "MJPG", 30),
+            anker_uvc.VideoMode(640, 480, "YUYV", 30),
+            anker_uvc.VideoMode(640, 360, "YUYV", 30),
+            anker_uvc.VideoMode(320, 240, "YUYV", 30),
+            anker_uvc.VideoMode(2560, 1440, "H264", 30),
+            anker_uvc.VideoMode(1920, 1080, "H264", 60),
+            anker_uvc.VideoMode(1280, 720, "H264", 60),
+            anker_uvc.VideoMode(640, 480, "H264", 60),
+            anker_uvc.VideoMode(640, 360, "H264", 60),
+            anker_uvc.VideoMode(320, 240, "H264", 60),
+        ]
+        filtered = anker_uvc.filter_primary_video_modes(all_modes)
+        self.assertEqual(
+            filtered,
+            [
+                anker_uvc.VideoMode(2560, 1440, "MJPG", 30),
+                anker_uvc.VideoMode(1920, 1080, "H264", 60),
+                anker_uvc.VideoMode(1920, 1080, "MJPG", 30),
+                anker_uvc.VideoMode(1280, 720, "H264", 60),
+                anker_uvc.VideoMode(1280, 720, "MJPG", 30),
+            ],
+        )
+
+        # Fallback quando nenhum modo passa o filtro
+        only_sd = [anker_uvc.VideoMode(640, 480, "YUYV", 30)]
+        self.assertEqual(anker_uvc.filter_primary_video_modes(only_sd), only_sd)
 
 
 class WebcamStatePersistenceTest(unittest.TestCase):
