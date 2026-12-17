@@ -1,5 +1,7 @@
 """Testes da interface com dispositivos falsos (Qt em modo offscreen)."""
 
+import ctypes
+import errno
 import os
 import socket
 import time
@@ -12,12 +14,14 @@ try:
 except ImportError:  # pragma: no cover
     raise unittest.SkipTest("PySide6 não está instalado")
 
+import anker_uvc
 import app as appmod
 import automation
 import battery_log
 import glorious_hid
 import headphones_tab
 import mouse_tab
+import webcam_tab
 from battery_logic import BatteryAlerts
 from task_queue import TaskQueue
 from via_hid import RGBState
@@ -91,6 +95,159 @@ class AbsentMouse:
         return None
 
 
+class AbsentWebcam:
+    path = None
+    connected = False
+
+    def connect(self):
+        raise FileNotFoundError("sem webcam (teste)")
+
+    def close(self):
+        pass
+
+    def read_all(self):
+        raise FileNotFoundError("sem webcam (teste)")
+
+
+class FakeWebcam:
+    """Webcam Anker C200 falsa para testar sincronização, perfis e confirmações."""
+
+    def __init__(self) -> None:
+        self.path = "/dev/video0"
+        self.connected = True
+        self.fov = 78
+        self.mic_pickup = 90
+        self.horizontal_flip = False
+        self.hdr = True
+        self.calls: list[tuple] = []
+        self.exposure_auto = 0  # arranca em Auto (não listado)
+        self.brightness = 128
+        self.video_modes = [
+            anker_uvc.VideoMode(2560, 1440, "MJPG", 30),
+            anker_uvc.VideoMode(1920, 1080, "MJPG", 30),
+            anker_uvc.VideoMode(1280, 720, "MJPG", 30),
+            anker_uvc.VideoMode(1920, 1080, "H264", 60),
+        ]
+        self.current_video_mode = anker_uvc.VideoMode(1280, 720, "MJPG", 30)
+        self.busy_on_video_mode = False
+        self.read_all_count = 0
+        self.read_vendor_count = 0
+        self.refresh_v4l2_count = 0
+
+    def connect(self) -> str:
+        self.connected = True
+        return self.path
+
+    def close(self) -> None:
+        self.connected = False
+
+    def _build_controls(self) -> list[anker_uvc.V4L2ControlInfo]:
+        exp_flags = anker_uvc.V4L2_CTRL_FLAG_INACTIVE if self.exposure_auto == 0 else 0
+        return [
+            anker_uvc.V4L2ControlInfo(
+                ctrl_id=anker_uvc.V4L2_CID_BRIGHTNESS,
+                ctrl_type=anker_uvc.V4L2_CTRL_TYPE_INTEGER,
+                name="Brightness",
+                minimum=0,
+                maximum=255,
+                step=1,
+                default_value=128,
+                flags=0,
+                value=self.brightness,
+            ),
+            anker_uvc.V4L2ControlInfo(
+                ctrl_id=anker_uvc.V4L2_CID_EXPOSURE_AUTO,
+                ctrl_type=anker_uvc.V4L2_CTRL_TYPE_MENU,
+                name="Auto Exposure",
+                minimum=1,
+                maximum=1,
+                step=1,
+                default_value=1,
+                flags=0,
+                value=self.exposure_auto,
+                menu_items=[(1, "Manual Mode")],
+            ),
+            anker_uvc.V4L2ControlInfo(
+                ctrl_id=anker_uvc.V4L2_CID_EXPOSURE_ABSOLUTE,
+                ctrl_type=anker_uvc.V4L2_CTRL_TYPE_INTEGER,
+                name="Exposure Time, Absolute",
+                minimum=1,
+                maximum=5000,
+                step=1,
+                default_value=156,
+                flags=exp_flags,
+                value=156,
+            ),
+        ]
+
+    def read_vendor(self) -> dict[str, object]:
+        self.read_vendor_count += 1
+        return {
+            "path": self.path,
+            "fov": self.fov,
+            "mic_pickup": self.mic_pickup,
+            "horizontal_flip": self.horizontal_flip,
+        }
+
+    def refresh_v4l2_controls(self, _known) -> list[anker_uvc.V4L2ControlInfo]:
+        self.refresh_v4l2_count += 1
+        return self._build_controls()
+
+    def read_all(self) -> dict[str, object]:
+        self.read_all_count += 1
+        return {
+            "path": self.path,
+            "fov": self.fov,
+            "mic_pickup": self.mic_pickup,
+            "horizontal_flip": self.horizontal_flip,
+            "v4l2_controls": self._build_controls(),
+            "video_modes": list(self.video_modes),
+            "current_video_mode": self.current_video_mode,
+        }
+
+    def set_video_mode(self, mode: anker_uvc.VideoMode) -> anker_uvc.VideoMode:
+        if self.busy_on_video_mode:
+            raise OSError(errno.EBUSY, "dispositivo ocupado")
+        self.current_video_mode = mode
+        self.calls.append(("video_mode", mode))
+        return mode
+
+    def set_fov(self, fov: int) -> None:
+        self.fov = fov
+        self.calls.append(("fov", fov))
+
+    def set_mic_pickup(self, deg: int) -> None:
+        self.mic_pickup = deg
+        self.calls.append(("mic", deg))
+
+    def set_horizontal_flip(self, enabled: bool) -> None:
+        self.horizontal_flip = enabled
+        self.calls.append(("flip", enabled))
+
+    def set_hdr(self, enabled: bool) -> None:
+        self.hdr = enabled
+        self.calls.append(("hdr", enabled))
+
+    def set_v4l2_control(self, ctrl_id: int, value: int) -> None:
+        self.calls.append(("v4l2", ctrl_id, value))
+        if ctrl_id == anker_uvc.V4L2_CID_EXPOSURE_AUTO:
+            self.exposure_auto = value
+        elif ctrl_id == anker_uvc.V4L2_CID_BRIGHTNESS:
+            self.brightness = value
+
+    def apply_quick_profile(self, fov: int, mic_pickup: int, hdr: bool | None, horizontal_flip: bool) -> None:
+        self.fov = fov
+        self.mic_pickup = mic_pickup
+        self.horizontal_flip = horizontal_flip
+        if hdr is not None:
+            self.hdr = hdr
+        self.calls.append(("profile", fov, mic_pickup, hdr, horizontal_flip))
+
+    def factory_reset(self) -> None:
+        self.calls.append(("factory_reset",))
+        self.connected = False
+
+
 class FakeHeadphones:
     """Auscultadores falsos: cada operação demora `delay` e regista a ordem e a concorrência."""
 
@@ -155,6 +312,8 @@ def isolate_gui(case: unittest.TestCase) -> None:
     patch(case, headphones_tab, "subscribe_bluez_changes", lambda cb: None)
     patch(case, headphones_tab, "get_audio_profiles", lambda mac: (None, []))
     patch(case, headphones_tab, "set_audio_profile", lambda mac, pid: True)
+    patch(case, webcam_tab, "AnkerC200Device", AbsentWebcam)
+    patch(case, webcam_tab.WebcamTab, "_setup_udev_monitor", lambda self: None)
 
 
 class TaskQueueTest(unittest.TestCase):
@@ -510,6 +669,143 @@ class MainWindowTest(unittest.TestCase):
         self.assertEqual(appmod.hhmm_to_qtime("7:05", "18:00"), QTime(7, 5))
         self.assertEqual(appmod.hhmm_to_qtime("disparate", "18:00"), QTime(18, 0))
         self.assertEqual(appmod.hhmm_to_qtime(None, "07:30"), QTime(7, 30))
+
+
+class WebcamTabTest(unittest.TestCase):
+    def _make_tab(self, device_cls):
+        qt_app()
+        isolate_gui(self)
+        patch(self, webcam_tab, "AnkerC200Device", device_cls)
+        tab = webcam_tab.WebcamTab()
+        self.addCleanup(tab.close_device)
+        self.assertTrue(pump(lambda: not tab._sync_busy))
+        return tab
+
+    def test_disconnected_state_disables_controls_without_errors(self):
+        tab = self._make_tab(AbsentWebcam)
+        self.assertIn("não detetada", tab.status_lbl.text())
+        self.assertFalse(tab.vendor_card.isEnabled())
+        self.assertFalse(tab.quick_card.isEnabled())
+        self.assertFalse(tab.reset_btn.isEnabled())
+        self.assertEqual(tab.feedback_lbl.text(), "")
+
+    def test_sync_populates_controls_and_inactive_v4l2_shows_auto(self):
+        tab = self._make_tab(FakeWebcam)
+        self.assertEqual(tab.status_lbl.text(), "Ligada · /dev/video0")
+        self.assertTrue(tab.vendor_card.isEnabled())
+        self.assertTrue(tab._fov_buttons[78].isChecked())
+        self.assertTrue(tab._mic_buttons[90].isChecked())
+        self.assertFalse(tab.mirror_cb.isChecked())
+
+        exp_entry = tab._v4l2_widgets[anker_uvc.V4L2_CID_EXPOSURE_ABSOLUTE]
+        self.assertFalse(exp_entry["widget"].isEnabled())
+        self.assertEqual(exp_entry["value_lbl"].text(), "auto")
+
+        bri_entry = tab._v4l2_widgets[anker_uvc.V4L2_CID_BRIGHTNESS]
+        self.assertTrue(bri_entry["widget"].isEnabled())
+        self.assertEqual(bri_entry["widget"].value(), 128)
+
+    def test_fov_mic_and_quick_profile_buttons_run_via_queue(self):
+        tab = self._make_tab(FakeWebcam)
+        initial_read_all = tab.device.read_all_count
+
+        tab._fov_buttons[65].click()
+        self.assertTrue(pump(lambda: ("fov", 65) in tab.device.calls))
+        self.assertEqual(tab.state.fov, 65)
+        # Alterar FOV usa read_vendor() em vez de read_all()
+        self.assertGreaterEqual(tab.device.read_vendor_count, 1)
+        self.assertEqual(tab.device.read_all_count, initial_read_all)
+
+        tab._mic_buttons[0].click()
+        self.assertTrue(pump(lambda: ("mic", 0) in tab.device.calls))
+        self.assertEqual(tab.state.mic_pickup, 0)
+
+        tab.apply_quick_profile("Espelho (78° · Mirror)")
+        self.assertTrue(pump(lambda: ("profile", 78, 90, True, True) in tab.device.calls))
+        self.assertTrue(tab.mirror_cb.isChecked())
+        self.assertTrue(tab.hdr_cb.isChecked())
+        self.assertTrue(tab._fov_buttons[78].isChecked())
+        self.assertEqual(tab.device.read_all_count, initial_read_all)
+
+    def test_resolution_combo_changes_mode_and_reverts_on_ebusy(self):
+        tab = self._make_tab(FakeWebcam)
+        self.assertEqual(tab.resolution_combo.count(), 4)
+        self.assertEqual(
+            tab.resolution_combo.currentData(),
+            anker_uvc.VideoMode(1280, 720, "MJPG", 30),
+        )
+
+        target_2k = anker_uvc.VideoMode(2560, 1440, "MJPG", 30)
+        idx_2k = tab._find_video_mode_index(target_2k)
+        self.assertGreaterEqual(idx_2k, 0)
+        tab.resolution_combo.setCurrentIndex(idx_2k)
+        self.assertTrue(pump(lambda: ("video_mode", target_2k) in tab.device.calls))
+        self.assertEqual(tab._current_video_mode, target_2k)
+        self.assertIn("2560×1440 (2K)", tab.feedback_lbl.text())
+
+        # Quando a câmara está ocupada noutra app (EBUSY), reverte e explica
+        tab.device.busy_on_video_mode = True
+        h264_mode = anker_uvc.VideoMode(1920, 1080, "H264", 60)
+        idx_h264 = tab._find_video_mode_index(h264_mode)
+        tab.resolution_combo.setCurrentIndex(idx_h264)
+        self.assertTrue(pump(lambda: "ocupada" in tab.feedback_lbl.text()))
+        self.assertEqual(tab.resolution_combo.currentData(), target_2k)
+        self.assertEqual(tab._current_video_mode, target_2k)
+
+    def test_leaving_unlisted_auto_exposure_prompts_and_respects_cancel_or_confirm(self):
+        tab = self._make_tab(FakeWebcam)
+        exp_combo = tab._v4l2_widgets[anker_uvc.V4L2_CID_EXPOSURE_AUTO]["widget"]
+        self.assertEqual(exp_combo.currentData(), 0)
+        self.assertEqual(exp_combo.currentText(), "Automático")
+
+        manual_idx = exp_combo.findData(1)
+        self.assertGreaterEqual(manual_idx, 0)
+
+        with mock.patch.object(
+            webcam_tab.QMessageBox,
+            "question",
+            return_value=webcam_tab.QMessageBox.StandardButton.No,
+        ):
+            exp_combo.setCurrentIndex(manual_idx)
+        pump(lambda: False, timeout=0.1)
+        self.assertEqual(exp_combo.currentData(), 0)
+        self.assertNotIn(("v4l2", anker_uvc.V4L2_CID_EXPOSURE_AUTO, 1), tab.device.calls)
+
+        with mock.patch.object(
+            webcam_tab.QMessageBox,
+            "question",
+            return_value=webcam_tab.QMessageBox.StandardButton.Yes,
+        ):
+            exp_combo.setCurrentIndex(manual_idx)
+        self.assertTrue(pump(lambda: ("v4l2", anker_uvc.V4L2_CID_EXPOSURE_AUTO, 1) in tab.device.calls))
+        self.assertTrue(
+            pump(lambda: tab._v4l2_widgets[anker_uvc.V4L2_CID_EXPOSURE_ABSOLUTE]["widget"].isEnabled())
+        )
+
+    def test_factory_reset_requires_confirmation_and_clears_saved_hdr(self):
+        tab = self._make_tab(FakeWebcam)
+        tab.set_hdr(False)
+        self.assertTrue(pump(lambda: ("hdr", False) in tab.device.calls))
+        self.assertFalse(anker_uvc.load_webcam_state().hdr)
+
+        with mock.patch.object(
+            webcam_tab.QMessageBox,
+            "question",
+            return_value=webcam_tab.QMessageBox.StandardButton.No,
+        ):
+            tab.reset_btn.click()
+        pump(lambda: False, timeout=0.1)
+        self.assertNotIn(("factory_reset",), tab.device.calls)
+
+        with mock.patch.object(
+            webcam_tab.QMessageBox,
+            "question",
+            return_value=webcam_tab.QMessageBox.StandardButton.Yes,
+        ):
+            tab.reset_btn.click()
+        self.assertTrue(pump(lambda: ("factory_reset",) in tab.device.calls))
+        tab._reset_reconnect_timer.stop()
+        self.assertIsNone(anker_uvc.load_webcam_state().hdr)
 
 
 class SingleInstanceTest(unittest.TestCase):

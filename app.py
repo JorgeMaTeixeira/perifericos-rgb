@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from anker_uvc import FOV_PRESETS, MIC_MODES, QUICK_PROFILES
 from automation import (
     get_sun_times,
     is_service_active,
@@ -56,6 +57,7 @@ from headphones_tab import HeadphonesTab
 from mouse_tab import MouseTab
 from shared_utils import atomic_write_json, find_input_events, write_json_if_changed
 from task_queue import TaskQueue
+from webcam_tab import WebcamTab
 from via_hid import (
     DONGLE_PRODUCT_ID as KB_DONGLE_PID,
     EFFECTS,
@@ -233,6 +235,16 @@ QPushButton#powerBtn:checked {
 QPushButton#powerBtn:hover {
     border-color: #7c8598;
 }
+QPushButton#dangerBtn {
+    background-color: #2a2124;
+    border-color: #5c333a;
+    color: #ff8a8a;
+}
+QPushButton#dangerBtn:hover {
+    background-color: #3a272c;
+    border-color: #ff5e66;
+    color: #ffb0b3;
+}
 QCheckBox {
     spacing: 8px;
     color: #d6dbe4;
@@ -267,8 +279,8 @@ QTabBar::tab {
     background-color: #1b1e25;
     border: 1px solid #2b303b;
     border-radius: 8px;
-    padding: 8px 16px;
-    margin-right: 6px;
+    padding: 8px 12px;
+    margin-right: 4px;
     color: #9aa3b2;
     font-weight: 600;
 }
@@ -279,6 +291,32 @@ QTabBar::tab:selected {
 }
 QTabBar::tab:hover:!selected {
     color: #e6e9ef;
+}
+QScrollArea {
+    background: transparent;
+    border: none;
+}
+QScrollArea > QWidget > QWidget {
+    background: transparent;
+}
+QScrollBar:vertical {
+    background: #121418;
+    width: 8px;
+    margin: 2px 0;
+}
+QScrollBar::handle:vertical {
+    background: #2b303b;
+    border-radius: 4px;
+    min-height: 24px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #3f4656;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
 }
 """
 
@@ -879,6 +917,7 @@ class KeychronRGBWindow(QMainWindow):
         self.mouse_tab.batteryUpdated.connect(self._update_tray_tooltip)
         self.headphones_tab = HeadphonesTab()
         self.headphones_tab.batteryUpdated.connect(self._update_tray_tooltip)
+        self.webcam_tab = WebcamTab()
 
         auto_tab = QWidget()
         auto_tab_layout = QVBoxLayout(auto_tab)
@@ -887,9 +926,10 @@ class KeychronRGBWindow(QMainWindow):
         auto_tab_layout.addWidget(self.auto_card)
         auto_tab_layout.addStretch()
 
-        self.tabs.addTab(kb_tab, "Teclado · Keychron V6 Max")
-        self.tabs.addTab(self.mouse_tab, "Rato · Glorious Model I 2")
-        self.tabs.addTab(self.headphones_tab, "Auscultadores · REDMI Neo")
+        self.tabs.addTab(kb_tab, "Teclado · V6 Max")
+        self.tabs.addTab(self.mouse_tab, "Rato · Model I 2")
+        self.tabs.addTab(self.headphones_tab, "Auscultadores · Neo")
+        self.tabs.addTab(self.webcam_tab, "Webcam · C200")
         self.tabs.addTab(auto_tab, "Automação")
         outer_layout.addWidget(self.tabs)
         self._load_auto_ui()
@@ -1721,6 +1761,22 @@ class KeychronRGBWindow(QMainWindow):
             act.triggered.connect(lambda _, m=mode_id: self.headphones_tab.set_anc_mode(m))
             self._tray_hp_anc_menu.addAction(act)
 
+        self._tray_webcam_menu = menu.addMenu("Webcam (Anker C200)")
+        for fov_deg, fov_label in FOV_PRESETS.items():
+            act = QAction(f"FOV: {fov_label}", self._tray_webcam_menu)
+            act.triggered.connect(lambda _, d=fov_deg: self.webcam_tab.set_fov(d))
+            self._tray_webcam_menu.addAction(act)
+        self._tray_webcam_menu.addSeparator()
+        for mic_deg, mic_label in MIC_MODES.items():
+            act = QAction(f"Microfone: {mic_label}", self._tray_webcam_menu)
+            act.triggered.connect(lambda _, d=mic_deg: self.webcam_tab.set_mic_pickup(d))
+            self._tray_webcam_menu.addAction(act)
+        self._tray_webcam_menu.addSeparator()
+        for pname in QUICK_PROFILES:
+            act = QAction(f"Perfil: {pname}", self._tray_webcam_menu)
+            act.triggered.connect(lambda _, n=pname: self.webcam_tab.apply_quick_profile(n))
+            self._tray_webcam_menu.addAction(act)
+
         menu.addSeparator()
         quit_act = menu.addAction("Sair")
         quit_act.triggered.connect(self._quit_app)
@@ -1914,6 +1970,7 @@ class KeychronRGBWindow(QMainWindow):
         self._kb_queue.stop(wait=2.0)
         self.mouse_tab.close_device()
         self.headphones_tab.close_device()
+        self.webcam_tab.close_device()
         super().closeEvent(event)
 
 

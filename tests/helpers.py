@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 import automation
+import anker_uvc
 import battery_log
 import glorious_hid
 import redmi_bt
@@ -31,6 +32,7 @@ def isolate_state(case: unittest.TestCase) -> str:
         (glorious_hid, "MOUSE_STATE_PATH", "mouse_state.json"),
         (battery_log, "HISTORY_PATH", "battery_history.json"),
         (redmi_bt, "HEADPHONES_STATE_PATH", "headphones_state.json"),
+        (anker_uvc, "WEBCAM_STATE_PATH", "webcam_state.json"),
     ]
     for module, attr, filename in targets:
         patcher = mock.patch.object(module, attr, f"{tmp}/{filename}")

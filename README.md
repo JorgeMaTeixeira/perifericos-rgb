@@ -5,6 +5,7 @@ Aplicação desktop nativa em tema escuro (**PySide6**) para controlar a ilumina
 - **Keychron V6 Max (VIA v12):** controlo de efeitos, brilho, velocidade, cor, perfis rápidos, gravação na EEPROM e ligação automática via **2.4G (`Keychron Link`)** ou **USB-C**.
 - **Glorious Model I 2 Wireless:** leitura passiva da percentagem de bateria, deteção imediata de ligação/desligamento do cabo USB-C (via Netlink `udev` e `QSocketNotifier`, mantendo o *receiver* 2.4G aberto para captar o primeiro pacote pós-carga) e controlo de efeitos RGB, brilho, velocidade, DPI/polling e cor via **2.4G** ou **USB-C**.
 - **REDMI Headphones Neo (Bluetooth RFCOMM + PipeWire):** controlo de **ANC** (Desligado / Cancelamento de Ruído / Transparência), **Equalizador (EQ)**, **Perfis Rápidos**, **Ligação Dupla (Dual-Device)**, leitura/histórico de bateria, atalho na bandeja (*system tray*) e troca de codec/perfil **PipeWire** (`A2DP SBC / SBC-XQ` ↔ `HFP mSBC`).
+- **Anker PowerConf C200 (UVC Extension Unit 6 + V4L2):** controlo de **Campo de Visão (FOV: 65° / 78° / 95°)**, **Padrão do Microfone** (Direcional 90° / Omnidirecional 360°), **HDR**, **Espelhamento Horizontal**, **Perfis Rápidos**, seleção de **Resolução / Formato / FPS (V4L2)**, todos os **controlos V4L2 padrão** (Zoom/Pan/Tilt, Foco, Exposição, Anti-cintilação, Balanço de Brancos e Imagem), atalhos na bandeja, deteção USB automática (`udev`) e reposição de fábrica.
 - **Automação Silenciosa (`systemd --user`):** cálculo solar offline (nascer/pôr do sol) e deteção de bloqueio de ecrã GNOME via D-Bus para ligar/desligar as luzes automaticamente.
 
 ---
@@ -115,6 +116,7 @@ e com o dongle **Keychron Link (`3434:d030`)** na versão **`d.3.0`** + módulo 
 - `via_hid.py` — Protocolo VIA/QMK por HID para o **Keychron V6 Max**.
 - `glorious_hid.py` & `mouse_tab.py` — Protocolo HID e separador do **Glorious Model I 2 Wireless**.
 - `redmi_bt.py` & `headphones_tab.py` — Cliente RFCOMM, ligação/bateria BlueZ via D-Bus, integração `pactl` e separador dos **REDMI Headphones Neo**.
+- `anker_uvc.py` & `webcam_tab.py` — Cliente UVC Extension Unit 6 + V4L2 via `ioctl` e separador da **Anker PowerConf C200**.
 - `battery_log.py` & `battery_dialog.py` — Histórico de bateria persistente e gráfico de autonomia.
 - `battery_logic.py` — Regras de bateria partilhadas pela app e pelo serviço (avisos, poupança RGB, validade das leituras).
 - `task_queue.py` — Fila que executa comandos HID/Bluetooth fora da thread da interface, pela ordem pedida.
@@ -152,3 +154,19 @@ Os **REDMI Headphones Neo** utilizam **Bluetooth Classic RFCOMM** no **Canal 6**
 ## Créditos
 
 - Protocolo HID do Glorious Model I 2 Wireless baseado na documentação da comunidade: [`Krodity/glorious-i2`](https://github.com/Krodity/glorious-i2) e [`tvollstaedt/glorious-i2-battery`](https://github.com/tvollstaedt/glorious-i2-battery).
+- Protocolo UVC Extension Unit 6 da Anker PowerConf C200 baseado nos projetos da comunidade: [`erans/anker-powerconf-c200-linux-tools`](https://github.com/erans/anker-powerconf-c200-linux-tools) e [`upgreydd/anker-c200-linux`](https://github.com/upgreydd/anker-c200-linux).
+
+---
+
+## Protocolo UVC da Anker PowerConf C200 (`291a:3369`)
+
+A **Anker PowerConf C200** expõe os controlos proprietários (exclusivos do AnkerWork no Windows/macOS) através da **UVC Extension Unit 6** (`{41769ea2-04de-e347-8b2b-f4341aff003b}`) via `UVCIOC_CTRL_QUERY`, com payloads de 60 bytes modificados por *read-modify-write*:
+
+- **`0x10` (Enquadramento / Microfone):** bytes `2..3` (LE) definem o **FOV** (`65`, `78`, `95`) e bytes `5..6` (LE) definem a captação do **microfone** (`90` direcional / `0` omnidirecional).
+- **`0x11` (Espelho Horizontal):** byte `0` (`0` / `1`).
+- **`0x13` (HDR):** byte `0` (`0` / `1`). O firmware devolve sempre `1` na leitura mesmo após desligar, pelo que a aplicação guarda a preferência localmente em `webcam_state.json`.
+- **`0x0d` (Reposição de Fábrica):** `[0x01, 0x01, 0x00, ...]` repõe os padrões e reinicia o dispositivo USB.
+
+> **Nota sobre Exposição Automática:** a C200 arranca em modo automático (`value = 0`), mas o menu V4L2 apenas anuncia *Manual Mode*. Ao sair do modo automático, voltar a ativá-lo requer desligar e voltar a ligar o cabo USB ou usar *Repor de Fábrica* — a interface pede confirmação antes dessa alteração.
+>
+> **Nota sobre Resolução e Formato (V4L2):** o seletor de resolução (`VIDIOC_S_FMT` / `VIDIOC_S_PARM`) define o formato por defeito do dispositivo quando nenhuma outra app está a capturar vídeo (`EBUSY` se estiver ocupada). Aplicações como Chrome, Zoom ou OBS negociam o seu próprio formato ao iniciar o stream.
